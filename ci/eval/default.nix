@@ -103,7 +103,7 @@ let
         myChunk=$2
         system=$3
         outputDir=$4
-        preEvalFile=$5
+        sliceFile="$outputDir/slices/$myChunk.json"
 
         # Default is 5, higher values effectively disable the warning.
         # This randomly breaks Eval.
@@ -125,12 +125,13 @@ let
           --show-trace \
           --arg chunkSize "$chunkSize" \
           --arg myChunk "$myChunk" \
-          --arg preEvalFile "$preEvalFile" \
+          --arg preEvalFile "$sliceFile" \
+          --arg preSliced true \
           --arg systems "[ \"$system\" ]" \
           --arg includeBroken ${lib.boolToString includeBroken} \
           --argstr extraNixpkgsConfigJson ${lib.escapeShellArg (builtins.toJSON extraNixpkgsConfig)} \
           -I ${nixpkgs} \
-          -I "$preEvalFile" \
+          -I "$sliceFile" \
           > "$outputDir/result/$myChunk" \
           2> "$outputDir/stderr/$myChunk"
         exitCode=$?
@@ -207,16 +208,36 @@ let
             seq_end=0
           ''}
 
-          mkdir -p "$chunkOutputDir"/{result,stats,timestats,stderr}
+          mkdir -p "$chunkOutputDir"/{result,stats,timestats,stderr,slices}
+
+          jq -c \
+            --argjson chunkSize "$chunkSize" \
+            --argjson seqEnd "$seq_end" \
+            '
+              . as $in |
+              range(0; $seqEnd + 1) as $i |
+              {
+                paths: $in.paths[$i * $chunkSize : ($i + 1) * $chunkSize],
+                attrPathsDisallowedForInternalUse: $in.attrPathsDisallowedForInternalUse
+              }
+            ' "$preEvalFile" |
+            awk -v dir="$chunkOutputDir/slices" -v seq_end="$seq_end" '
+              BEGIN { fmt = "%s/%0" length(seq_end) "d.json" }
+              {
+                out = sprintf(fmt, dir, NR - 1)
+                print > out
+                close(out)
+              }
+            '
 
           runAllChunks() {
             seq -w 0 "$seq_end" |
               xargs -I{} -P"$cores" \
-              ${singleChunk} "$chunkSize" {} "$evalSystem" "$chunkOutputDir" "$preEvalFile"
+              ${singleChunk} "$chunkSize" {} "$evalSystem" "$chunkOutputDir"
           }
 
           if [[ -n "$countInstructions" ]]; then
-            export seq_end cores chunkSize evalSystem chunkOutputDir preEvalFile
+            export seq_end cores chunkSize evalSystem chunkOutputDir
             export -f runAllChunks
             perf stat \
               --event instructions:u --field-separator , --output "$chunkOutputDir"/perf-output-file \

@@ -9,11 +9,16 @@
   includeBroken,
   systems,
   extraNixpkgsConfigJson,
+  preSliced ? false,
 }:
 
 let
   preEvalResult = lib.importJSON preEvalFile;
-  myAttrpaths = lib.sublist (chunkSize * myChunk) chunkSize preEvalResult.paths;
+  myAttrpaths =
+    if preSliced then
+      preEvalResult.paths
+    else
+      lib.sublist (chunkSize * myChunk) chunkSize preEvalResult.paths;
 
   unfiltered = import ./outpaths.nix {
     inherit path;
