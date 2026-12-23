@@ -33,12 +33,19 @@
     config.allowAliases = false;
     overlays = [ ];
   },
+  # Optional list of path prefixes that can appear in `(pkgs.nixos { }).config.meta`.
+  # When set, NixOS module evaluation is skipped if no changed file matches any prefix.
+  modulePathPrefixes ? null,
 }:
 let
   nixpkgsRoot = toString ../../.. + "/";
   stripNixpkgsRootFromKeys = lib.mapAttrs' (
     file: value: lib.nameValuePair (lib.removePrefix nixpkgsRoot file) value
   );
+
+  hasModuleChanges =
+    modulePathPrefixes == null
+    || lib.any (file: lib.any (prefix: lib.hasPrefix prefix file) modulePathPrefixes) changedFiles;
 
   moduleMeta = (pkgs.nixos { }).config.meta;
 
@@ -125,11 +132,13 @@ let
       fileToMaintainerMap.${lib.removeSuffix "/default.nix" file} or [ ]
     );
 
-  changedFileEntities = lib.concatMap (
-    file:
-    userPings { inherit file; } (maintainersForFile fileUsers file)
-    ++ lib.concatMap (teamPings { inherit file; }) (maintainersForFile fileTeams file)
-  ) changedFiles;
+  changedFileEntities = lib.optionals hasModuleChanges (
+    lib.concatMap (
+      file:
+      userPings { inherit file; } (maintainersForFile fileUsers file)
+      ++ lib.concatMap (teamPings { inherit file; }) (maintainersForFile fileTeams file)
+    ) changedFiles
+  );
 
   userPings =
     context:

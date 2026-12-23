@@ -312,6 +312,64 @@ let
         users = { };
       };
     };
+    testModulePathPrefixesSkipsNixosEval = {
+      expr = fun {
+        pkgs = (mockPkgs { packages = [ [ "hello" ] ]; }) // {
+          nixos = _: throw "pkgs.nixos should not be evaluated when no module prefix matches";
+        };
+        changedFiles = [ "pkgs/by-name/he/hello/package.nix" ];
+        affectedAttrPaths = [ ];
+        modulePathPrefixes = [
+          "nixos/"
+          "modules/"
+          "lib/modules/"
+        ];
+      };
+      expected = {
+        packages = [ [ "hello" ] ];
+        teams."100" = [
+          { attrPath = [ "hello" ]; }
+        ];
+        users."0" = [
+          { attrPath = [ "hello" ]; }
+        ];
+      };
+    };
+    testModulePathPrefixesEvaluatesMatchingPrefixes = {
+      expr = fun {
+        pkgs = mockPkgs {
+          modules = [
+            "nixos/modules/services/foo"
+            "lib/modules/generic/meta-maintainers.nix"
+          ];
+        };
+        changedFiles = [
+          "nixos/modules/services/foo/default.nix"
+          "lib/modules/generic/meta-maintainers.nix"
+        ];
+        affectedAttrPaths = [ ];
+        modulePathPrefixes = [
+          "nixos/"
+          "modules/"
+          "lib/modules/"
+        ];
+      };
+      expected = {
+        packages = [ ];
+        teams."100" = [
+          { file = "nixos/modules/services/foo/default.nix"; }
+        ];
+        teams."101" = [
+          { file = "lib/modules/generic/meta-maintainers.nix"; }
+        ];
+        users."0" = [
+          { file = "nixos/modules/services/foo/default.nix"; }
+        ];
+        users."1" = [
+          { file = "lib/modules/generic/meta-maintainers.nix"; }
+        ];
+      };
+    };
     testGroupAttrdiffByPlatform = {
       expr = utils.groupAttrdiffByPlatform {
         added = [

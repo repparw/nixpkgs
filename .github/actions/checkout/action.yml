@@ -9,6 +9,8 @@ inputs:
     description: "Whether and which SHA to checkout for the target commit in the ./nixpkgs/trusted folder."
   untrusted-pin-bump:
     description: "Commit that bumps ci/pinned.json; when set, ./nixpkgs/untrusted and ./nixpkgs/untrusted-pinned are derived from this commit."
+  fetch-only:
+    description: "Optional SHA to fetch into the git object store without creating a worktree."
 
 runs:
   using: composite
@@ -25,6 +27,7 @@ runs:
         MERGED_SHA: ${{ inputs.merged-as-untrusted-at }}
         TARGET_SHA: ${{ inputs.target-as-trusted-at }}
         PIN_BUMP_SHA: ${{ inputs.untrusted-pin-bump }}
+        FETCH_ONLY_SHA: ${{ inputs.fetch-only }}
       with:
         retries: 3
         script: |
@@ -97,11 +100,20 @@ runs:
             }
           ].filter(({ sha }) => Boolean(sha))
 
+          const fetchShas = [
+            ...new Set(
+              [...commits.map(({ sha }) => sha), process.env.FETCH_ONLY_SHA].filter(Boolean)
+            ),
+          ]
+
           console.log('Checking out the following commits:', commits)
+          if (process.env.FETCH_ONLY_SHA) {
+            console.log('Fetching without checkout:', process.env.FETCH_ONLY_SHA)
+          }
 
           // Fetching all commits at once is much faster than doing multiple checkouts.
           // This would fail without --refetch, because the we had a partial clone before, but changed it above.
-          await run('git', 'fetch', '--depth=1', '--refetch', 'origin', ...(commits.map(({ sha }) => sha)))
+          await run('git', 'fetch', '--depth=1', '--refetch', 'origin', ...fetchShas)
 
           // On Linux, checking out onto tmpfs takes 1s and is faster by at least 10x.
           // Currently, on Darwin we can only allocate 3.5GB, which isn't enough.
