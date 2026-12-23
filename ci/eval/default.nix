@@ -210,7 +210,10 @@ let
           mkdir -p "$chunkOutputDir"/{result,stats,timestats,stderr}
 
           runAllChunks() {
-            seq -w 0 "$seq_end" |
+            jq -n -r \
+              --argjson seqEnd "$seq_end" \
+              --argjson cores "${cores:-1}" \
+              -f ${./schedule-chunks.jq} |
               xargs -I{} -P"$cores" \
               ${singleChunk} "$chunkSize" {} "$evalSystem" "$chunkOutputDir" "$preEvalFile"
           }
