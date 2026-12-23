@@ -9,6 +9,9 @@ inputs:
     description: "Whether and which SHA to checkout for the target commit in the ./nixpkgs/trusted folder."
   untrusted-pin-bump:
     description: "Commit that bumps ci/pinned.json; when set, ./nixpkgs/untrusted and ./nixpkgs/untrusted-pinned are derived from this commit."
+  tmpfs-active-only:
+    description: "On Linux, mount tmpfs only at ./nixpkgs/untrusted instead of the entire ./nixpkgs directory."
+    default: "true"
 
 runs:
   using: composite
@@ -25,10 +28,11 @@ runs:
         MERGED_SHA: ${{ inputs.merged-as-untrusted-at }}
         TARGET_SHA: ${{ inputs.target-as-trusted-at }}
         PIN_BUMP_SHA: ${{ inputs.untrusted-pin-bump }}
+        TMPFS_ACTIVE_ONLY: ${{ inputs.tmpfs-active-only }}
       with:
         retries: 3
         script: |
-          const { rm, writeFile } = require('node:fs/promises')
+          const { mkdir, rm, symlink, writeFile } = require('node:fs/promises')
           const { spawn } = require('node:child_process')
           const { join } = require('node:path')
 
@@ -76,39 +80,75 @@ runs:
             return data
           }
 
+          const mergedSha = process.env.MERGED_SHA
+          const targetSha = process.env.TARGET_SHA
           const pin_bump_sha = process.env.PIN_BUMP_SHA
+          const tmpfsActiveOnly = process.env.TMPFS_ACTIVE_ONLY?.toLowerCase() !== 'false'
+
+          const untrustedPinnedSha = await getPinnedSha(pin_bump_sha || mergedSha)
+          const trustedPinnedSha = await getPinnedSha(targetSha)
+          const deduplicatePinned = Boolean(
+            untrustedPinnedSha &&
+            trustedPinnedSha &&
+            untrustedPinnedSha === trustedPinnedSha
+          )
 
           const commits = [
             {
-              sha: process.env.MERGED_SHA,
+              sha: mergedSha,
               path: 'untrusted',
             },
+            ...(!deduplicatePinned
+              ? [{
+                  sha: untrustedPinnedSha,
+                  path: 'untrusted-pinned',
+                }]
+              : []),
             {
-              sha: await getPinnedSha(pin_bump_sha || process.env.MERGED_SHA),
-              path: 'untrusted-pinned'
-            },
-            {
-              sha: process.env.TARGET_SHA,
+              sha: targetSha,
               path: 'trusted',
             },
             {
-              sha: await getPinnedSha(process.env.TARGET_SHA),
-              path: 'trusted-pinned'
-            }
+              sha: trustedPinnedSha,
+              path: 'trusted-pinned',
+            },
           ].filter(({ sha }) => Boolean(sha))
 
           console.log('Checking out the following commits:', commits)
+          if (deduplicatePinned) {
+            console.log('Deduplicating identical pinned SHA: symlinking nixpkgs/untrusted-pinned -> trusted-pinned')
+          }
 
           // Fetching all commits at once is much faster than doing multiple checkouts.
           // This would fail without --refetch, because the we had a partial clone before, but changed it above.
-          await run('git', 'fetch', '--depth=1', '--refetch', 'origin', ...(commits.map(({ sha }) => sha)))
+          const uniqueShas = [...new Set(commits.map(({ sha }) => sha))]
+          await run('git', 'fetch', '--depth=1', '--refetch', 'origin', ...uniqueShas)
 
           // On Linux, checking out onto tmpfs takes 1s and is faster by at least 10x.
           // Currently, on Darwin we can only allocate 3.5GB, which isn't enough.
           // See https://github.com/NixOS/nixpkgs/pull/506437
-          await run('mkdir', 'nixpkgs')
+          // When tmpfs-active-only is enabled on Linux, mount tmpfs only at nixpkgs/untrusted
+          // to reclaim ~1.0-1.5 GiB of runner RAM while keeping the active eval worktree fast.
+          await mkdir('nixpkgs')
           if (process.env.RUNNER_OS === 'Linux') {
-            await run('sudo', 'mount', '-t', 'tmpfs', 'tmpfs', 'nixpkgs')
+            if (tmpfsActiveOnly) {
+              if (mergedSha) {
+                const untrustedDir = join('nixpkgs', 'untrusted')
+                await mkdir(untrustedDir)
+                await run(
+                  'sudo',
+                  'mount',
+                  '-t',
+                  'tmpfs',
+                  '-o',
+                  `uid=${process.getuid()},gid=${process.getgid()},mode=0755`,
+                  'tmpfs',
+                  untrustedDir,
+                )
+              }
+            } else {
+              await run('sudo', 'mount', '-t', 'tmpfs', 'tmpfs', 'nixpkgs')
+            }
           }
 
           // Git worktree setup can race when multiple worktrees are created and
@@ -118,6 +158,10 @@ runs:
             await run('git', 'worktree', 'add', join('nixpkgs', path), sha, '--no-checkout')
             await run('git', '-C', join('nixpkgs', path), 'sparse-checkout', 'disable')
             await run('git', '-C', join('nixpkgs', path), 'checkout', '--progress')
+          }
+
+          if (deduplicatePinned) {
+            await symlink('trusted-pinned', join('nixpkgs', 'untrusted-pinned'))
           }
 
           // Apply pin bump to untrusted worktree
