@@ -20,7 +20,8 @@ The following arguments can be used to fine-tune performance:
   Only each supported system gets a separate derivation, so it doesn't make sense to set this higher than that number.
 - `--cores`: The number of cores to use for each job.
   Recommended to set this to the number of cores on your system divided by `--max-jobs`.
-- `--arg chunkSize`: The number of attributes that are evaluated simultaneously on a single core.
+- `--arg chunkSize`: The target weighted attribute budget evaluated on a single core per chunk.
+  Heavy prefixes (such as `tests` and top-level packages) receive fewer attributes per chunk, while light homogeneous package sets (such as `haskellPackages` and `python*Packages`) receive more, keeping per-chunk memory balanced.
   Lowering this decreases memory usage at the cost of increased evaluation time.
   If this is too high, there won't be enough chunks to process them in parallel, and will also increase evaluation time.
   The default is 5000.
