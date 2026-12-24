@@ -97,13 +97,9 @@ class DiffParityTest(unittest.TestCase):
             "unmaintained.x86_64-linux": {
                 "maintainers": [],
             },
-            # Missing maintainers key -> filtered out
+            # Missing maintainers key -> defaults to [] and is filtered out
             "no-maintainers-key.x86_64-linux": {
                 "description": "No maintainers field",
-            },
-            # Null maintainers value -> filtered out
-            "null-maintainers.x86_64-linux": {
-                "maintainers": None,
             },
         }
 
@@ -115,6 +111,56 @@ class DiffParityTest(unittest.TestCase):
                 {"maintainers": [101, 202], "package": "python312Packages.numpy"},
             ],
         )
+
+    def test_extract_maintainers_missing_key_defaults_to_empty(self) -> None:
+        meta = {
+            "p.x86_64-linux": {"description": "missing maintainers key"},
+        }
+        self.assertEqual(eval_diff.extract_maintainers(meta), [])
+
+    def test_extract_maintainers_rejects_null_and_non_list(self) -> None:
+        for bad_value in [None, "alice", 123, True, {"githubId": 1}]:
+            with self.subTest(maintainers=bad_value):
+                meta = {
+                    "p.x86_64-linux": {
+                        "maintainers": bad_value,
+                    },
+                }
+                with self.assertRaises(TypeError):
+                    eval_diff.extract_maintainers(meta)
+
+    def test_cli_fails_on_null_maintainers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bp = root / "before-paths.json"
+            ap = root / "after-paths.json"
+            am = root / "after-meta.json"
+            diff_out = root / "diff.json"
+            maint_out = root / "maintainers.json"
+
+            bp.write_text("{}", encoding="utf-8")
+            ap.write_text("{}", encoding="utf-8")
+            am.write_text(
+                json.dumps({"p.x86_64-linux": {"maintainers": None}}),
+                encoding="utf-8",
+            )
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve().parent / "diff.py"),
+                    str(bp),
+                    str(ap),
+                    str(am),
+                    str(diff_out),
+                    str(maint_out),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("TypeError", proc.stderr)
 
     def test_cli_end_to_end_and_combine_jq_compatibility(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

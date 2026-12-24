@@ -51,7 +51,12 @@ def extract_maintainers(meta: dict[str, dict[str, Any]]) -> list[dict[str, Any]]
         package = key.rsplit(".", 1)[0]
         if not package:
             continue
-        raw_maintainers = meta[key].get("maintainers") or []
+        raw_maintainers = meta[key].get("maintainers", [])
+        if not isinstance(raw_maintainers, list):
+            raise TypeError(
+                f"Expected a list for maintainers of {key!r}, "
+                f"got {type(raw_maintainers).__name__}"
+            )
         if not raw_maintainers:
             continue
         result.append(

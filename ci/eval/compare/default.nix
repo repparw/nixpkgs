@@ -204,13 +204,6 @@ let
         convertToPackagePlatformAttrs (diffAttrs.changed ++ diffAttrs.removed)
       );
       changedFiles = lib.importJSON touchedFilesJson;
-      # Only NixOS modules (nixos/) and generic modules imported by them
-      # (modules/, lib/modules/) can appear in `(pkgs.nixos { }).config.meta`.
-      modulePathPrefixes = [
-        "nixos/"
-        "modules/"
-        "lib/modules/"
-      ];
     })
     users
     teams
