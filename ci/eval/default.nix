@@ -148,18 +148,6 @@ let
           kill $PPID
           exit 1
         fi
-
-        # Extract compact per-chunk paths and meta JSON after nix-env has exited
-        # so the two processes never overlap in memory within a worker slot.
-        jqStartEpoch=$(date +%s)
-        if ! jq -c 'map_values(.outputs)' "$outputDir/result/$myChunk" > "$outputDir/paths/$myChunk" \
-          || ! jq -c 'map_values(.meta)' "$outputDir/result/$myChunk" > "$outputDir/meta/$myChunk"; then
-          echo "JSON extraction failed for chunk $myChunk ($passName) on $system"
-          kill $PPID
-          exit 1
-        fi
-        rm "$outputDir/result/$myChunk"
-        echo "Chunk $myChunk ($passName) on $system jq done [$(( $(date +%s) - jqStartEpoch ))s elapsed]"
       '';
     in
     runCommand "nixpkgs-eval-${evalSystem}"
@@ -226,7 +214,7 @@ let
             seq_end=0
           ''}
 
-          mkdir -p "$chunkOutputDir"/{result,paths,meta,stats,timestats,stderr}
+          mkdir -p "$chunkOutputDir"/{result,stats,timestats,stderr}
 
           printf -v "$attrCountVar" '%s' "$attrCount"
           printf -v "$chunkCountVar" '%s' "$chunkCount"
@@ -241,39 +229,6 @@ let
           for chunk in $(seq -w 0 "$seq_end"); do
             printf '%s %s %s\n' "$chunk" "$chunkOutputDir" "$preEvalFile"
           done
-        }
-
-        # Concatenate compact single-line JSON objects ("{...}\n") in deterministic order.
-        # Empty objects ("{}\n") are skipped so no leading or double commas are emitted.
-        mergeJsonObjects() {
-          local outFile=$1
-          shift
-          local first=1
-          local f size rc
-          {
-            printf '{'
-            for f in "$@"; do
-              [[ -f "$f" ]] || continue
-              size=$(wc -c < "$f")
-              # Skip empty objects ("{}\n" is 3 bytes)
-              if (( size <= 3 )); then
-                continue
-              fi
-              if (( first )); then
-                first=0
-              else
-                printf ','
-              fi
-              # Strip leading '{' (1 byte) and trailing '}\n' (2 bytes)
-              rc=0
-              tail -c +2 "$f" | head -c $(( size - 3 )) || rc=$?
-              # Ignore SIGPIPE (141) from tail when head closes the pipe after reading size - 3 bytes
-              if (( rc != 0 && rc != 141 )); then
-                return "$rc"
-              fi
-            done
-            printf '}\n'
-          } > "$outFile"
         }
 
         chunkOutputDirs=$(mktemp -d)
@@ -352,21 +307,9 @@ let
           cp "$chunkOutputDirs"/allowed/instructions $out/${evalSystem}/instructions
         fi
 
-        # Merge per-chunk paths and meta JSON in parallel using deterministic C-locale ordering
-        # (allowed chunks followed by disallowed chunks).
         mergeStartEpoch=$(date +%s)
-        (
-          export LC_ALL=C
-          mergeJsonObjects "$out/${evalSystem}/paths.json" "$chunkOutputDirs"/allowed/paths/* "$chunkOutputDirs"/disallowed/paths/*
-        ) &
-        mergePathsPid=$!
-        (
-          export LC_ALL=C
-          mergeJsonObjects "$out/${evalSystem}/meta.json" "$chunkOutputDirs"/allowed/meta/* "$chunkOutputDirs"/disallowed/meta/*
-        ) &
-        mergeMetaPid=$!
-        wait "$mergePathsPid"
-        wait "$mergeMetaPid"
+        cat "$chunkOutputDirs"/*/result/* | jq -s 'add | map_values(.outputs)' > $out/${evalSystem}/paths.json
+        cat "$chunkOutputDirs"/*/result/* | jq -s 'add | map_values(.meta)' > $out/${evalSystem}/meta.json
         echo "Merged paths.json and meta.json [$(( $(date +%s) - mergeStartEpoch ))s elapsed]"
       '';
 
