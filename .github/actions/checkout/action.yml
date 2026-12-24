@@ -9,9 +9,12 @@ inputs:
     description: "Whether and which SHA to checkout for the target commit in the ./nixpkgs/trusted folder."
   untrusted-pin-bump:
     description: "Commit that bumps ci/pinned.json; when set, ./nixpkgs/untrusted and ./nixpkgs/untrusted-pinned are derived from this commit."
+  deduplicate-pinned:
+    description: "When ./nixpkgs/untrusted-pinned and ./nixpkgs/trusted-pinned resolve to the same commit, check out trusted-pinned once and symlink untrusted-pinned to it."
+    default: "false"
   tmpfs-active-only:
     description: "On Linux, mount tmpfs only at ./nixpkgs/untrusted instead of the entire ./nixpkgs directory."
-    default: "true"
+    default: "false"
 
 runs:
   using: composite
@@ -28,6 +31,7 @@ runs:
         MERGED_SHA: ${{ inputs.merged-as-untrusted-at }}
         TARGET_SHA: ${{ inputs.target-as-trusted-at }}
         PIN_BUMP_SHA: ${{ inputs.untrusted-pin-bump }}
+        DEDUPLICATE_PINNED: ${{ inputs.deduplicate-pinned }}
         TMPFS_ACTIVE_ONLY: ${{ inputs.tmpfs-active-only }}
       with:
         retries: 3
@@ -83,11 +87,13 @@ runs:
           const mergedSha = process.env.MERGED_SHA
           const targetSha = process.env.TARGET_SHA
           const pin_bump_sha = process.env.PIN_BUMP_SHA
-          const tmpfsActiveOnly = process.env.TMPFS_ACTIVE_ONLY?.toLowerCase() !== 'false'
+          const deduplicatePinnedEnabled = process.env.DEDUPLICATE_PINNED?.toLowerCase() === 'true'
+          const tmpfsActiveOnly = process.env.TMPFS_ACTIVE_ONLY?.toLowerCase() === 'true'
 
           const untrustedPinnedSha = await getPinnedSha(pin_bump_sha || mergedSha)
           const trustedPinnedSha = await getPinnedSha(targetSha)
           const deduplicatePinned = Boolean(
+            deduplicatePinnedEnabled &&
             untrustedPinnedSha &&
             trustedPinnedSha &&
             untrustedPinnedSha === trustedPinnedSha
