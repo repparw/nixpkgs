@@ -100,10 +100,11 @@ let
       singleChunk = writeShellScript "single-chunk" ''
         set -euo pipefail
         chunkSize=$1
-        myChunk=$2
-        system=$3
+        system=$2
+        myChunk=$3
         outputDir=$4
         preEvalFile=$5
+        passName=$(basename "$outputDir")
 
         # Default is 5, higher values effectively disable the warning.
         # This randomly breaks Eval.
@@ -111,10 +112,10 @@ let
 
         export NIX_SHOW_STATS=1
         export NIX_SHOW_STATS_PATH="$outputDir/stats/$myChunk"
-        echo "Chunk $myChunk on $system start"
+        echo "Chunk $myChunk ($passName) on $system start [$(date +%s)]"
         set +e
         command time -o "$outputDir/timestats/$myChunk" \
-          -f "Chunk $myChunk on $system done [%MKB max resident, %Es elapsed] %C" \
+          -f "Chunk $myChunk ($passName) on $system done [%MKB max resident, %Es elapsed] %C" \
           nix-env -f "${nixpkgs}/ci/eval/chunk.nix" \
           --eval-system "$system" \
           --option restrict-eval true \
@@ -141,9 +142,11 @@ let
           echo "Evaluation failed with exit code $exitCode"
           # This immediately halts all xargs processes
           kill $PPID
+          exit "$exitCode"
         elif [[ -s "$outputDir/stderr/$myChunk" ]]; then
           echo "Nixpkgs on $system evaluated with warnings, aborting"
           kill $PPID
+          exit 1
         fi
       '';
     in
@@ -191,11 +194,15 @@ let
           done
         ) &
 
-        chunkedEval() {
+        prepareEvalPass() {
           local chunkOutputDir=$1
           local preEvalFile=$2
+          local attrCountVar=$3
+          local chunkCountVar=$4
+          local seqEndVar=$5
 
-          local attrCount=$(jq '.paths | length' "$preEvalFile")
+          local attrCount
+          attrCount=$(jq '.paths | length' "$preEvalFile")
           echo "Attribute count: $attrCount"
           echo "Chunk size: $chunkSize"
           # Same as `attrCount / chunkSize` but rounded up
@@ -209,38 +216,57 @@ let
 
           mkdir -p "$chunkOutputDir"/{result,stats,timestats,stderr}
 
-          runAllChunks() {
-            seq -w 0 "$seq_end" |
-              xargs -I{} -P"$cores" \
-              ${singleChunk} "$chunkSize" {} "$evalSystem" "$chunkOutputDir" "$preEvalFile"
-          }
+          printf -v "$attrCountVar" '%s' "$attrCount"
+          printf -v "$chunkCountVar" '%s' "$chunkCount"
+          printf -v "$seqEndVar" '%s' "$seq_end"
+        }
 
-          if [[ -n "$countInstructions" ]]; then
-            export seq_end cores chunkSize evalSystem chunkOutputDir preEvalFile
-            export -f runAllChunks
-            perf stat \
-              --event instructions:u --field-separator , --output "$chunkOutputDir"/perf-output-file \
-              bash -c runAllChunks
-            cat "$chunkOutputDir"/perf-output-file | tail -n 1 | cut -d, -f1 > "$chunkOutputDir"/instructions
-            rm "$chunkOutputDir"/perf-output-file
-          else
-            runAllChunks
-          fi
-
-          if (( chunkSize * chunkCount != attrCount )); then
-            # A final incomplete chunk would mess up the stats, don't include it
-            rm "$chunkOutputDir"/stats/"$seq_end"
-          fi
+        emitChunkJobs() {
+          local chunkOutputDir=$1
+          local preEvalFile=$2
+          local seq_end=$3
+          local chunk
+          for chunk in $(seq -w 0 "$seq_end"); do
+            printf '%s %s %s\n' "$chunk" "$chunkOutputDir" "$preEvalFile"
+          done
         }
 
         chunkOutputDirs=$(mktemp -d)
 
         # Preparation for the second eval
+        preEvalPrepStartEpoch=$(date +%s)
         disallowedAttributesPreEvalFile=$(mktemp)
         jq '{
           paths: (.attrPathsDisallowedForInternalUse | map(.attrPath)),
           attrPathsDisallowedForInternalUse: []
         }' ${preEvalFile} > "$disallowedAttributesPreEvalFile"
+        echo "Prepared disallowed pre-eval file [$(( $(date +%s) - preEvalPrepStartEpoch ))s elapsed]"
+
+        echo "Preparing the internally allowed attributes"
+        prepareEvalPass "$chunkOutputDirs"/allowed ${preEvalFile} allowedAttrCount allowedChunkCount allowedSeqEnd
+        echo "Preparing the internally disallowed attributes"
+        prepareEvalPass "$chunkOutputDirs"/disallowed "$disallowedAttributesPreEvalFile" disallowedAttrCount disallowedChunkCount disallowedSeqEnd
+
+        runAllowedChunks() {
+          emitChunkJobs "$chunkOutputDirs"/allowed "${preEvalFile}" "$allowedSeqEnd" |
+            xargs -n 3 -P"$cores" \
+              ${singleChunk} "$chunkSize" "$evalSystem"
+        }
+
+        runDisallowedChunks() {
+          emitChunkJobs "$chunkOutputDirs"/disallowed "$disallowedAttributesPreEvalFile" "$disallowedSeqEnd" |
+            xargs -n 3 -P"$cores" \
+              ${singleChunk} "$chunkSize" "$evalSystem"
+        }
+
+        runQueuedChunks() {
+          {
+            emitChunkJobs "$chunkOutputDirs"/allowed "${preEvalFile}" "$allowedSeqEnd"
+            emitChunkJobs "$chunkOutputDirs"/disallowed "$disallowedAttributesPreEvalFile" "$disallowedSeqEnd"
+          } |
+            xargs -n 3 -P"$cores" \
+              ${singleChunk} "$chunkSize" "$evalSystem"
+        }
 
         startEpoch=$(date +%s)
 
@@ -248,10 +274,30 @@ let
         # Because the first eval doesn't evaluate the disallowed attributes themselves, but we still want to check that they don't fail evaluation, we evaluate them separately in a second eval
         # The reason we need two evals is because we want disallowed attributes to be able to depend on other disallowed attributes, which inherently needs a separate Nixpkgs instantiation
         # And while we could interleave that instantiation into a single eval, that would ~double memory usage for all chunks, while doing it separately doesn't
-        echo "Evaluating the internally allowed attributes"
-        chunkedEval "$chunkOutputDirs"/allowed ${preEvalFile}
-        echo "Evaluating the internally disallowed attributes"
-        chunkedEval "$chunkOutputDirs"/disallowed "$disallowedAttributesPreEvalFile"
+        if [[ -n "$countInstructions" ]]; then
+          echo "Evaluating the internally allowed attributes (counting instructions) [$(date +%s)]"
+          export chunkOutputDirs allowedSeqEnd cores chunkSize evalSystem
+          export -f emitChunkJobs runAllowedChunks
+          perf stat \
+            --event instructions:u --field-separator , --output "$chunkOutputDirs"/allowed/perf-output-file \
+            bash -c runAllowedChunks
+          cat "$chunkOutputDirs"/allowed/perf-output-file | tail -n 1 | cut -d, -f1 > "$chunkOutputDirs"/allowed/instructions
+          rm "$chunkOutputDirs"/allowed/perf-output-file
+
+          echo "Evaluating the internally disallowed attributes [$(date +%s)]"
+          runDisallowedChunks
+        else
+          # Queue disallowed chunks behind allowed chunks in a single xargs worker pool
+          # so disallowed evaluation starts automatically as allowed workers enter their tail,
+          # while capping active workers at $cores.
+          echo "Evaluating the internally allowed and disallowed attributes [$(date +%s)]"
+          runQueuedChunks
+        fi
+
+        if (( chunkSize * allowedChunkCount != allowedAttrCount )); then
+          # A final incomplete chunk would mess up the stats, don't include it
+          rm -f "$chunkOutputDirs"/allowed/stats/"$allowedSeqEnd"
+        fi
 
         echo $(( $(date +%s) - startEpoch )) > "$out/${evalSystem}/total-time"
 
@@ -261,8 +307,10 @@ let
           cp "$chunkOutputDirs"/allowed/instructions $out/${evalSystem}/instructions
         fi
 
+        mergeStartEpoch=$(date +%s)
         cat "$chunkOutputDirs"/*/result/* | jq -s 'add | map_values(.outputs)' > $out/${evalSystem}/paths.json
         cat "$chunkOutputDirs"/*/result/* | jq -s 'add | map_values(.meta)' > $out/${evalSystem}/meta.json
+        echo "Merged paths.json and meta.json [$(( $(date +%s) - mergeStartEpoch ))s elapsed]"
       '';
 
   diff = callPackage ./diff.nix { };
