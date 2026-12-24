@@ -99,12 +99,11 @@ let
     let
       singleChunk = writeShellScript "single-chunk" ''
         set -euo pipefail
-        system=$1
-        outputDir=$2
-        preEvalFile=$3
-        myChunk=$4
-        chunkStart=$5
-        chunkLength=$6
+        chunkSize=$1
+        myChunk=$2
+        system=$3
+        outputDir=$4
+        preEvalFile=$5
 
         # Default is 5, higher values effectively disable the warning.
         # This randomly breaks Eval.
@@ -112,7 +111,7 @@ let
 
         export NIX_SHOW_STATS=1
         export NIX_SHOW_STATS_PATH="$outputDir/stats/$myChunk"
-        echo "Chunk $myChunk on $system start ($chunkLength attrs at $chunkStart)"
+        echo "Chunk $myChunk on $system start"
         set +e
         command time -o "$outputDir/timestats/$myChunk" \
           -f "Chunk $myChunk on $system done [%MKB max resident, %Es elapsed] %C" \
@@ -124,8 +123,8 @@ let
           --out-path --json \
           --meta \
           --show-trace \
-          --arg chunkStart "$chunkStart" \
-          --arg chunkLength "$chunkLength" \
+          --arg chunkSize "$chunkSize" \
+          --arg myChunk "$myChunk" \
           --arg preEvalFile "$preEvalFile" \
           --arg systems "[ \"$system\" ]" \
           --arg includeBroken ${lib.boolToString includeBroken} \
@@ -207,28 +206,35 @@ let
             return 0
           fi
 
-          jq -f ${./partition-chunks.jq} \
-            --argjson chunkSize "$chunkSize" \
-            "$preEvalFile" > "$chunkOutputDir/chunks.json"
-
-          local chunkCount=$(jq 'length' "$chunkOutputDir/chunks.json")
+          # Same as `attrCount / chunkSize` but rounded up
+          local chunkCount=$(( (attrCount - 1) / chunkSize + 1 ))
           echo "Chunk count: $chunkCount"
 
-          local chunkLimit=$chunkCount
+          local seq_end=$(( chunkCount - 1 ))
           ${lib.optionalString quickTest ''
-            chunkLimit=1
+            seq_end=0
           ''}
 
+          ${
+            if quickTest then
+              ''seq -w 0 "$seq_end" > "$chunkOutputDir/chunk-order"''
+            else
+              ''
+                jq -r -f ${./order-chunks.jq} \
+                  --argjson chunkSize "$chunkSize" \
+                  --argjson cores "$cores" \
+                  "$preEvalFile" > "$chunkOutputDir/chunk-order"
+              ''
+          }
+
           runAllChunks() {
-            jq -r --argjson limit "$chunkLimit" \
-              '.[0:$limit][] | "\(.id)\n\(.start)\n\(.length)"' \
-              "$chunkOutputDir/chunks.json" |
-              xargs -n 3 -P"$cores" \
-              ${singleChunk} "$evalSystem" "$chunkOutputDir" "$preEvalFile"
+            xargs -I{} -P"$cores" \
+              ${singleChunk} "$chunkSize" {} "$evalSystem" "$chunkOutputDir" "$preEvalFile" \
+              < "$chunkOutputDir/chunk-order"
           }
 
           if [[ -n "$countInstructions" ]]; then
-            export chunkLimit cores evalSystem chunkOutputDir preEvalFile
+            export cores chunkSize evalSystem chunkOutputDir preEvalFile
             export -f runAllChunks
             perf stat \
               --event instructions:u --field-separator , --output "$chunkOutputDir"/perf-output-file \
@@ -239,14 +245,9 @@ let
             runAllChunks
           fi
 
-          if (( chunkLimit > 1 )); then
-            local lastChunkId=$(jq -r '.[-1].id' "$chunkOutputDir/chunks.json")
-            local lastChunkWeight=$(jq -r '.[-1].weight' "$chunkOutputDir/chunks.json")
-            local budget=$(( chunkSize * 10 ))
-            if (( lastChunkWeight * 2 < budget )); then
-              # A final incomplete chunk would mess up the stats, don't include it
-              rm -f "$chunkOutputDir"/stats/"$lastChunkId"
-            fi
+          if (( chunkSize * chunkCount != attrCount )); then
+            # A final incomplete chunk would mess up the stats, don't include it
+            rm "$chunkOutputDir"/stats/"$seq_end"
           fi
         }
 

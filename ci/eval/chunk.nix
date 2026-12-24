@@ -1,13 +1,11 @@
-# This turns ./outpaths.nix into contiguous chunks of attribute paths.
+# This turns ./outpaths.nix into chunks of a fixed size.
 {
   lib ? import ../../lib,
   path ? ../..,
   # The file containing the preEval result
   preEvalFile,
-  chunkSize ? null,
-  myChunk ? null,
-  chunkStart ? chunkSize * myChunk,
-  chunkLength ? chunkSize,
+  chunkSize,
+  myChunk,
   includeBroken,
   systems,
   extraNixpkgsConfigJson,
@@ -15,7 +13,7 @@
 
 let
   preEvalResult = lib.importJSON preEvalFile;
-  myAttrpaths = lib.sublist chunkStart chunkLength preEvalResult.paths;
+  myAttrpaths = lib.sublist (chunkSize * myChunk) chunkSize preEvalResult.paths;
 
   unfiltered = import ./outpaths.nix {
     inherit path;
