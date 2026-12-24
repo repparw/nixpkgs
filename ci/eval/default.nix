@@ -212,7 +212,7 @@ let
           runAllChunks() {
             jq -n -r \
               --argjson seqEnd "$seq_end" \
-              --argjson cores "${cores:-1}" \
+              --argjson cores "$cores" \
               -f ${./schedule-chunks.jq} |
               xargs -I{} -P"$cores" \
               ${singleChunk} "$chunkSize" {} "$evalSystem" "$chunkOutputDir" "$preEvalFile"
