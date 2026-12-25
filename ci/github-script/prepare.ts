@@ -102,7 +102,20 @@ export default async ({
         .filter(({ stable, type }) => type.includes('primary') && stable)
         .sort((a, b) => b.version.localeCompare(a.version))
 
-      async function mergeBase({
+      // The target can also be a primary or secondary branch. Reuse its
+      // comparison when preparing a review for a wrong target.
+      const comparisons = new Map<string, ReturnType<typeof compareBranch>>()
+
+      function mergeBase(candidate: BranchClassification) {
+        const cached = comparisons.get(candidate.branch)
+        if (cached) return cached
+
+        const result = compareBranch(candidate)
+        comparisons.set(candidate.branch, result)
+        return result
+      }
+
+      async function compareBranch({
         branch,
         order,
         version,
@@ -144,15 +157,16 @@ export default async ({
 
       // Secondary development branches for the selected version only.
       const secondary = branches.filter(
-        ({ branch, type, version }) =>
+        ({ type, version }) =>
           type.includes('secondary') && version === candidates[0].version,
       )
 
       // Make sure that we always check the current target as well, even if its a WIP branch.
-      secondary.push(classify(base.ref))
+      secondary.push(baseClassification)
 
-      for (const branch of secondary) {
-        const nextCandidate = await mergeBase(branch)
+      for (const candidate of secondary) {
+        if (comparisons.has(candidate.branch)) continue
+        const nextCandidate = await mergeBase(candidate)
         if (candidates[0].commits === nextCandidate.commits)
           candidates.push(nextCandidate)
         if (candidates[0].commits > nextCandidate.commits)
@@ -179,7 +193,7 @@ export default async ({
       core.info(`best candidate: ${best.branch}`)
 
       if (best.branch !== base.ref) {
-        const current = await mergeBase(classify(base.ref))
+        const current = await mergeBase(baseClassification)
         const body = [
           `The PR's base branch is set to \`${current.branch}\`, but ${current.commits === 10000 ? 'at least 10000' : current.commits - best.commits} commits from the \`${best.branch}\` branch are included. Make sure you know the [right base branch for your changes](https://github.com/NixOS/nixpkgs/blob/master/CONTRIBUTING.md#branch-conventions), then:`,
           `- If the changes should go to the \`${best.branch}\` branch, [change the base branch](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/changing-the-base-branch-of-a-pull-request).`,
