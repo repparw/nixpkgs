@@ -1,6 +1,7 @@
 {
   pkgs ? import ../../.. {
-    config = { };
+    system = "x86_64-linux";
+    config.allowAliases = false;
     overlays = [ ];
   },
   lib ? pkgs.lib,

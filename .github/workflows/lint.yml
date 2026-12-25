@@ -53,6 +53,10 @@ jobs:
             exit 1
           fi
 
+      # Eval / compare uses the trusted target, so test the candidate in the sandbox here.
+      - name: Test evaluation comparison
+        run: nix-build nixpkgs/untrusted/ci --arg nixpkgs ./nixpkgs/untrusted-pinned -A compare-tests --no-out-link
+
   parse:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
