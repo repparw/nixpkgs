@@ -7,6 +7,8 @@ inputs:
     description: "Whether and which SHA to checkout for the merge commit in the ./nixpkgs/untrusted folder."
   target-as-trusted-at:
     description: "Whether and which SHA to checkout for the target commit in the ./nixpkgs/trusted folder."
+  fetch-only:
+    description: "Additional SHA to fetch for git diff without checking it out or fetching its pin."
   untrusted-pin-bump:
     description: "Commit that bumps ci/pinned.json; when set, ./nixpkgs/untrusted and ./nixpkgs/untrusted-pinned are derived from this commit."
 
@@ -24,6 +26,7 @@ runs:
       env:
         MERGED_SHA: ${{ inputs.merged-as-untrusted-at }}
         TARGET_SHA: ${{ inputs.target-as-trusted-at }}
+        FETCH_ONLY_SHA: ${{ inputs.fetch-only }}
         PIN_BUMP_SHA: ${{ inputs.untrusted-pin-bump }}
       with:
         retries: 3
@@ -101,7 +104,9 @@ runs:
 
           // Fetching all commits at once is much faster than doing multiple checkouts.
           // This would fail without --refetch, because the we had a partial clone before, but changed it above.
-          await run('git', 'fetch', '--depth=1', '--refetch', 'origin', ...(commits.map(({ sha }) => sha)))
+          const refs = commits.map(({ sha }) => sha)
+          if (process.env.FETCH_ONLY_SHA) refs.push(process.env.FETCH_ONLY_SHA)
+          await run('git', 'fetch', '--depth=1', '--refetch', 'origin', ...refs)
 
           // On Linux, checking out onto tmpfs takes 1s and is faster by at least 10x.
           // Currently, on Darwin we can only allocate 3.5GB, which isn't enough.
