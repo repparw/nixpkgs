@@ -40,6 +40,7 @@ let
     file: value: lib.nameValuePair (lib.removePrefix nixpkgsRoot file) value
   );
 
+  inherit (import ./utils.nix { inherit lib; }) isModuleFile;
   moduleMeta = (pkgs.nixos { }).config.meta;
 
   # Currently just nixos module maintainers, but in the future we can use this for code owners too
@@ -76,6 +77,14 @@ let
       )
     ));
 
+  # Each platform can report the same package. genericClosure visits each
+  # path once in input order without the quadratic cost of lib.unique on
+  # large rebuilds. Only the starting paths are needed, so there are no edges.
+  uniqueAttrPaths = builtins.genericClosure {
+    startSet = map (key: { inherit key; }) affectedAttrPaths;
+    operator = _: [ ];
+  };
+
   relevantAffectedAttrPaths = lib.filter (
     attrPath:
     # Some packages might be reported as changed on a different platform, but
@@ -85,7 +94,7 @@ let
       package = lib.attrByPath attrPath null pkgs;
     in
     package != null && anyMatchingFiles (relevantFilenames package)
-  ) affectedAttrPaths;
+  ) (map (entry: entry.key) uniqueAttrPaths);
 
   # Extract attributes that changed from by-name paths.
   # This allows pinging reviewers for pure refactors.
@@ -129,7 +138,7 @@ let
     file:
     userPings { inherit file; } (maintainersForFile fileUsers file)
     ++ lib.concatMap (teamPings { inherit file; }) (maintainersForFile fileTeams file)
-  ) changedFiles;
+  ) (lib.filter isModuleFile changedFiles);
 
   userPings =
     context:
