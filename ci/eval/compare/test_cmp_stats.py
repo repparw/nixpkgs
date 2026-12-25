@@ -8,6 +8,30 @@ compare = stats["perform_pairwise_tests"]
 
 
 class CompareStatsTest(unittest.TestCase):
+    def test_gc_rounding(self):
+        # Real aarch64-darwin chunks at four-decimal rounding boundaries.
+        before = [5.313, 1.8780000000000001, 0.598, 1.12]
+        after = [4.005, 2.238, 0.621, 1.312]
+        result = compare(
+            {str(i): {"time.gc": v} for i, v in enumerate(before)},
+            {str(i): {"time.gc": v} for i, v in enumerate(after)},
+        )
+        self.assertEqual(
+            result.to_markdown(False).splitlines()[-1],
+            "| time.gc  |        2.2272 |       2.0440 |     -0.1832 |            3.8849 |    0.6636 |  -0.4808 |",
+        )
+        eight = [5.313, 1.8780000000000001, 0.598, 0.598, 1.12, 1.298, 1.063, 1.518]
+        self.assertEqual(format(stats["mean"](eight), ".4f"), "1.6733")
+
+    def test_overflowing_variance(self):
+        result = compare(
+            {"a": {"x": 1}, "b": {"x": 2}},
+            {"a": {"x": 1e155}, "b": {"x": 2}},
+        )
+        self.assertEqual(result.updated[0].t_stat, 0)
+        self.assertEqual(result.updated[0].p_value, 1)
+        self.assertTrue(result.to_markdown(False).endswith("|    1.0000 | -        |"))
+
     def test_two_sided_probability(self):
         # Reference values from 2 * scipy.stats.t.sf(2, df).
         probability = stats["student_t_p_value"]

@@ -173,17 +173,20 @@ def student_t_p_value(t: float, df: int) -> float:
     return max(p, 0.0)  # Roundoff in the far tail.
 
 
-def paired_test(diffs: list[float], mean: float) -> tuple[float, float]:
+def paired_test(diffs: list[float], mean_diff: float) -> tuple[float, float]:
     """Return the two-sided p-value and signed t statistic for paired changes."""
-    if not math.isfinite(mean):
+    if not math.isfinite(mean_diff):
         return math.nan, math.nan
     df = len(diffs) - 1
-    error = math.sqrt(fmean((d - mean) ** 2 for d in diffs) / df)
+    # Float multiplication gives infinity on overflow, as in the original
+    # NumPy variance calculation. Exponentiation raises OverflowError.
+    deviations = (d - mean_diff for d in diffs)
+    error = math.sqrt(mean([x * x for x in deviations]) / df)
     if error == 0:
-        if mean == 0:
+        if mean_diff == 0:
             return math.nan, math.nan
-        return 0.0, math.copysign(math.inf, mean)
-    t = mean / error
+        return 0.0, math.copysign(math.inf, mean_diff)
+    t = mean_diff / error
     return student_t_p_value(t, df), t
 
 
@@ -195,11 +198,32 @@ def percentage(diff: float, before: float) -> float:
     return 100 * diff / before
 
 
+def float_sum(values: list[float]) -> float:
+    """Preserve NumPy's pairwise sum order at four-decimal rounding boundaries."""
+    # Longer arrays split recursively at a multiple of eight. Within each
+    # block, accumulate eight partial sums before adding any trailing samples.
+    n = len(values)
+    if n > 128:
+        mid = (n // 2) // 8 * 8
+        return float_sum(values[:mid]) + float_sum(values[mid:])
+
+    stop = n - n % 8
+    total = 0.0
+    if stop:
+        partials = list(map(float, values[:8]))
+        for i in range(8, stop):
+            partials[i % 8] += values[i]
+        a, b, c, d, e, f, g, h = partials
+        total = ((a + b) + (c + d)) + ((e + f) + (g + h))
+    for value in values[stop:]:
+        total += value
+    return total
+
+
 def mean(values: list[float]) -> float:
-    # fmean raises on mixed infinities, e.g. changes from zero in both directions.
-    if math.inf in values and -math.inf in values:
-        return math.nan
-    return fmean(values)
+    if all(isinstance(value, int) for value in values):
+        return fmean(values)
+    return float_sum(values) / len(values)
 
 
 def markdown_table(headers: list[str], rows: list[list]) -> str:
