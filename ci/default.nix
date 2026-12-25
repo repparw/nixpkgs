@@ -62,6 +62,13 @@ rec {
   };
 
   # CI jobs
+  compare-stats-tests = pkgs.runCommand "compare-stats-tests" { } ''
+    cp ${./eval/compare/cmp-stats.py} cmp-stats.py
+    cp ${./eval/compare/test_cmp_stats.py} test_cmp_stats.py
+    ${pkgs.python3.interpreter} -I test_cmp_stats.py
+    touch "$out"
+  '';
+
   lib-tests = import ../lib/tests/release.nix { inherit pkgs; };
   # The lib tests may assert on specific error messages which are
   # implementation-defined. Run them under Lix too so that nixpkgs do not
