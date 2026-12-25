@@ -68,7 +68,7 @@ export default async ({
       throw new Error('The PR targets a channel branch.')
     }
 
-    const checkBaseBranch = async () => {
+    const findBaseBranch = async () => {
       if (!headClassification.type.includes('wip')) return
 
       // In the following, we look at the git history to determine the base branch that
@@ -87,7 +87,7 @@ export default async ({
       // to look at way more than 10k commits in that case. Thus, we try to minimize the
       // number of requests across releases:
       // - First, we look at the primary development branches only: master and release-xx.yy,
-      //   starting with the primary branch matching the PR's base version when available.
+      //   starting with master and the newest release, then older releases as needed.
       //   The branch with the fewest commits gives us the release this PR belongs to.
       // - We then compare this number against the relevant staging branches for this release
       //   in parallel to find the exact branch that this belongs to.
@@ -132,108 +132,60 @@ export default async ({
         return promise
       }
 
-      // All potential development branches.
-      // Overlap `listBranches` with comparisons against branches guaranteed to exist:
-      // `base.ref` is always evaluated, and `master` is checked first for non-stable bases.
-      const branchesPromise = github
-        .paginate(github.rest.repos.listBranches, {
-          ...context.repo,
-          per_page: 100,
-        })
-        .then((list) => list.map(({ name }) => classify(name)))
+      // Start the newest release comparison as soon as the branch list arrives,
+      // even if the master or target comparison is still running.
+      async function getBranches() {
+        const branches = (
+          await github.paginate(github.rest.repos.listBranches, {
+            ...context.repo,
+            per_page: 100,
+          })
+        ).map(({ name }) => classify(name))
+        const [latest, ...older] = branches
+          .filter(({ stable, type }) => type.includes('primary') && stable)
+          .sort((a, b) => b.version.localeCompare(a.version))
 
-      const prefetched: Promise<unknown>[] = [mergeBase(baseClassification)]
-      if (!baseClassification.stable && base.ref !== 'master') {
-        prefetched.push(mergeBase(classify('master')))
+        return { branches, older, newest: latest && (await mergeBase(latest)) }
       }
 
-      const [branches] = await Promise.all([branchesPromise, ...prefetched])
+      const [master, current, { branches, newest, older }] = await Promise.all([
+        mergeBase(classify('master')),
+        mergeBase(baseClassification),
+        getBranches(),
+      ])
 
-      // All stable primary development branches from latest to oldest.
-      const releases = branches
-        .filter(({ stable, type }) => type.includes('primary') && stable)
-        .sort((a, b) => b.version.localeCompare(a.version))
-
-      const master = classify('master')
-      const canonicalPrimaries = [master, ...releases]
-
-      // Check the primary branch matching the PR's base version first (when it exists)
-      // so PRs targeting `master` or `release-*` don't pay a >10k-commit comparison against
-      // an unrelated release branch.
-      const preferredPrimary = baseClassification.stable
-        ? releases.find(({ version }) => version === baseClassification.version)
-        : master
-      const orderedPrimaries = preferredPrimary
-        ? [
-            preferredPrimary,
-            ...canonicalPrimaries.filter(
-              ({ branch }) => branch !== preferredPrimary.branch,
-            ),
-          ]
-        : canonicalPrimaries
-
-      const primaryResults: MergeBaseResult[] = []
-      const seenBranches = new Set<string>()
-
-      for (const primary of orderedPrimaries) {
-        const nextCandidate = await mergeBase(primary)
-        primaryResults.push(nextCandidate)
-        seenBranches.add(primary.branch)
-        // The number 10000 is principally arbitrary, but the GitHub API returns this value
-        // when the number of commits exceeds it in reality. The difference between two stable releases
-        // is certainly more than 10k commits, thus this works for us as well: If we're targeting
-        // a wrong release, the number *will* be 10000.
-        if (nextCandidate.commits < 10000) break
-      }
-
-      // Preserve canonical primary ordering ([master, ...releases]) when breaking ties
-      // (for example, if every primary branch returned 10000 commits).
-      const canonicalOrder = new Map(
-        canonicalPrimaries.map((primary, index) => [primary.branch, index]),
-      )
-      primaryResults.sort(
-        (a, b) =>
-          (canonicalOrder.get(a.branch) ?? Infinity) -
-          (canonicalOrder.get(b.branch) ?? Infinity),
-      )
-
-      // Multiple branches can be OK at the same time, if the PR was created of a merge-base,
-      // thus storing as array.
-      let candidates: MergeBaseResult[] = []
-      for (const nextCandidate of primaryResults) {
-        if (
-          candidates.length === 0 ||
-          candidates[0].commits > nextCandidate.commits
+      let candidates = [master]
+      function consider(candidate: MergeBaseResult) {
+        if (candidate.commits < candidates[0].commits) {
+          candidates = [candidate]
+        } else if (
+          candidate.commits === candidates[0].commits &&
+          !candidates.some(({ branch }) => branch === candidate.branch)
         ) {
-          candidates = [nextCandidate]
-        } else if (candidates[0].commits === nextCandidate.commits) {
-          candidates.push(nextCandidate)
+          candidates.push(candidate)
         }
+      }
+
+      // Near a branch cut, both master and the newest release can be below
+      // GitHub's 10000-commit cap. Compare both before applying the cutoff.
+      // Consider master first so it selects the staging branches on a tie.
+      if (newest) consider(newest)
+      for (const release of older) {
+        if (candidates[0].commits < 10000) break
+        consider(await mergeBase(release))
       }
 
       core.info(`This PR is for NixOS ${candidates[0].version}.`)
 
-      // Secondary development branches for the selected version only, plus the current target
-      // (even if it's a WIP branch), deduplicated against branches already evaluated.
-      const secondary = [
-        ...branches.filter(
-          ({ type, version }) =>
-            type.includes('secondary') && version === candidates[0].version,
-        ),
-        baseClassification,
-      ].filter(({ branch }) => {
-        if (seenBranches.has(branch)) return false
-        seenBranches.add(branch)
-        return true
-      })
-
-      const secondaryResults = await Promise.all(secondary.map(mergeBase))
-      for (const nextCandidate of secondaryResults) {
-        if (candidates[0].commits === nextCandidate.commits)
-          candidates.push(nextCandidate)
-        if (candidates[0].commits > nextCandidate.commits)
-          candidates = [nextCandidate]
+      const secondary = branches.filter(
+        ({ type, version }) =>
+          type.includes('secondary') && version === candidates[0].version,
+      )
+      for (const candidate of await Promise.all(secondary.map(mergeBase))) {
+        consider(candidate)
       }
+      // The current target may also be a WIP branch or an older release.
+      consider(current)
 
       // If the current branch is among the candidates, this is always better than any other,
       // thus sorting at -1.
@@ -254,31 +206,7 @@ export default async ({
       )
       core.info(`best candidate: ${best.branch}`)
 
-      if (best.branch !== base.ref) {
-        const current = await mergeBase(baseClassification)
-        const body = [
-          `The PR's base branch is set to \`${current.branch}\`, but ${current.commits === 10000 ? 'at least 10000' : current.commits - best.commits} commits from the \`${best.branch}\` branch are included. Make sure you know the [right base branch for your changes](https://github.com/NixOS/nixpkgs/blob/master/CONTRIBUTING.md#branch-conventions), then:`,
-          `- If the changes should go to the \`${best.branch}\` branch, [change the base branch](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/changing-the-base-branch-of-a-pull-request).`,
-          `- If the changes should go to the \`${current.branch}\` branch, rebase your PR onto the correct merge-base:`,
-          '  ```bash',
-          `  # git rebase --onto $(git merge-base upstream/${current.branch} HEAD) $(git merge-base upstream/${best.branch} HEAD)`,
-          `  git rebase --onto ${current.sha} ${best.sha}`,
-          `  git push --force-with-lease`,
-          '  ```',
-        ].join('\n')
-
-        await postReview({
-          github,
-          context,
-          core,
-          dry,
-          body,
-          event: 'REQUEST_CHANGES',
-          reviewKey,
-        })
-      } else {
-        await dismissReviews({ github, context, core, dry, reviewKey })
-      }
+      return { best, current }
     }
 
     const getTargetAndSystems = async () => {
@@ -319,8 +247,37 @@ export default async ({
         })
       ).map((file) => file.filename)
 
-    const [, { isMergeable, mergedSha, targetSha, systems }, files] =
-      await Promise.all([checkBaseBranch(), getTargetAndSystems(), getFiles()])
+    const [branchCheck, { isMergeable, mergedSha, targetSha, systems }, files] =
+      await Promise.all([findBaseBranch(), getTargetAndSystems(), getFiles()])
+
+    // Only mutate reviews once all parallel reads have succeeded.
+    if (branchCheck) {
+      const { best, current } = branchCheck
+      if (best.branch !== base.ref) {
+        const body = [
+          `The PR's base branch is set to \`${current.branch}\`, but ${current.commits === 10000 ? 'at least 10000' : current.commits - best.commits} commits from the \`${best.branch}\` branch are included. Make sure you know the [right base branch for your changes](https://github.com/NixOS/nixpkgs/blob/master/CONTRIBUTING.md#branch-conventions), then:`,
+          `- If the changes should go to the \`${best.branch}\` branch, [change the base branch](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/changing-the-base-branch-of-a-pull-request).`,
+          `- If the changes should go to the \`${current.branch}\` branch, rebase your PR onto the correct merge-base:`,
+          '  ```bash',
+          `  # git rebase --onto $(git merge-base upstream/${current.branch} HEAD) $(git merge-base upstream/${best.branch} HEAD)`,
+          `  git rebase --onto ${current.sha} ${best.sha}`,
+          `  git push --force-with-lease`,
+          '  ```',
+        ].join('\n')
+
+        await postReview({
+          github,
+          context,
+          core,
+          dry,
+          body,
+          event: 'REQUEST_CHANGES',
+          reviewKey,
+        })
+      } else {
+        await dismissReviews({ github, context, core, dry, reviewKey })
+      }
+    }
 
     if (isMergeable) {
       core.info('The PR can be merged.')

@@ -223,11 +223,65 @@ function createHarness(opts: MockOptions = {}) {
   }
 }
 
-test('master PR skips release-* comparisons, deduplicates master, and runs independent API calls concurrently', async () => {
+const distantBranch = {
+  total_commits: 10000,
+  merge_base_commit: { sha: 'distant' },
+}
+
+for (const [baseRef, expected] of [
+  ['release-26.11', 'master'],
+  ['master', 'release-26.11'],
+]) {
+  test(`near a branch cut, request changes when ${expected} is closer than ${baseRef}`, async () => {
+    const h = createHarness({
+      baseRef,
+      branches: ['master', 'release-26.05', 'release-26.11'],
+      compareResults: {
+        [baseRef]: { total_commits: 24, merge_base_commit: { sha: baseRef } },
+        [expected]: { total_commits: 1, merge_base_commit: { sha: expected } },
+      },
+    })
+
+    await h.run()
+
+    assert.deepEqual(h.compareCalls.sort(), [
+      'master...head-sha-111',
+      'release-26.11...head-sha-111',
+    ])
+    assert.ok(h.infos.includes(`best candidate: ${expected}`))
+    assert.equal(h.createdReviews.length, 1)
+    assert.equal(h.createdReviews[0].event, 'REQUEST_CHANGES')
+    assert.match(h.createdReviews[0].body ?? '', /but 23 commits/)
+  })
+}
+
+test('tied primaries use master for staging comparisons and prefer the current target', async () => {
+  const h = createHarness({
+    baseRef: 'release-26.11',
+    branches: ['release-26.11', 'master', 'staging', 'staging-26.11'],
+    compareResults: {
+      master: { total_commits: 2, merge_base_commit: { sha: 'master' } },
+      'release-26.11': {
+        total_commits: 2,
+        merge_base_commit: { sha: 'release' },
+      },
+      staging: { total_commits: 2, merge_base_commit: { sha: 'staging' } },
+    },
+  })
+
+  await h.run()
+
+  assert.ok(h.infos.includes('This PR is for NixOS unstable.'))
+  assert.ok(h.infos.includes('candidates: release-26.11,master,staging'))
+  assert.equal(h.createdReviews.length, 0)
+})
+
+test('master PR checks only the newest release, deduplicates master, and overlaps API calls', async () => {
   const h = createHarness({
     baseRef: 'master',
     delayMs: 15,
     compareResults: {
+      'release-26.05': distantBranch,
       master: { total_commits: 1, merge_base_commit: { sha: 'mb-master' } },
       staging: { total_commits: 40, merge_base_commit: { sha: 'mb-staging' } },
       'staging-next': {
@@ -247,17 +301,16 @@ test('master PR skips release-* comparisons, deduplicates master, and runs indep
 
   await h.run()
 
-  // release-26.05 and release-25.11 must NOT be queried.
   assert.deepEqual(
     h.compareCalls.filter((c) => c.startsWith('release-')),
-    [],
+    ['release-26.05...head-sha-111'],
   )
   // master must be queried exactly once (never duplicated via base.ref).
   assert.equal(
     h.compareCalls.filter((c) => c.startsWith('master...')).length,
     1,
   )
-  assert.equal(h.compareCalls.length, 5)
+  assert.equal(h.compareCalls.length, 6)
   assert.ok(h.infos.includes('candidates: master'))
   assert.ok(h.infos.includes('best candidate: master'))
   assert.equal(h.createdReviews.length, 0)
@@ -273,6 +326,7 @@ test('staging PR deduplicates staging and breaks ties in favor of base.ref', asy
   const h = createHarness({
     baseRef: 'staging-next',
     compareResults: {
+      'release-26.05': distantBranch,
       master: { total_commits: 2, merge_base_commit: { sha: 'mb-master' } },
       staging: { total_commits: 2, merge_base_commit: { sha: 'mb-staging' } },
       'staging-next': {
@@ -296,16 +350,18 @@ test('staging PR deduplicates staging and breaks ties in favor of base.ref', asy
     h.compareCalls.filter((c) => c.startsWith('staging-next...')).length,
     1,
   )
-  assert.equal(h.compareCalls.length, 5)
+  assert.equal(h.compareCalls.length, 6)
   assert.ok(h.infos.includes('candidates: staging-next,master,staging'))
   assert.ok(h.infos.includes('best candidate: staging-next'))
   assert.equal(h.createdReviews.length, 0)
 })
 
-test('release-25.11 backport PR checks release-25.11 first and skips master and release-26.05', async () => {
+test('release-25.11 backport reuses the target comparison after two capped primaries', async () => {
   const h = createHarness({
     baseRef: 'release-25.11',
     compareResults: {
+      master: distantBranch,
+      'release-26.05': distantBranch,
       'release-25.11': {
         total_commits: 1,
         merge_base_commit: { sha: 'mb-2511' },
@@ -331,22 +387,23 @@ test('release-25.11 backport PR checks release-25.11 first and skips master and 
     h.compareCalls.filter(
       (c) => c.startsWith('master...') || c.startsWith('release-26.05...'),
     ),
-    [],
+    ['master...head-sha-111', 'release-26.05...head-sha-111'],
   )
   assert.equal(
     h.compareCalls.filter((c) => c.startsWith('release-25.11...')).length,
     1,
   )
-  assert.equal(h.compareCalls.length, 4)
+  assert.equal(h.compareCalls.length, 6)
   assert.ok(h.infos.includes('This PR is for NixOS 25.11.'))
   assert.ok(h.infos.includes('best candidate: release-25.11'))
   assert.equal(h.createdReviews.length, 0)
 })
 
-test('staging-26.05 PR checks release-26.05 first and deduplicates staging-26.05', async () => {
+test('staging-26.05 PR checks master and deduplicates staging-26.05', async () => {
   const h = createHarness({
     baseRef: 'staging-26.05',
     compareResults: {
+      master: distantBranch,
       'release-26.05': {
         total_commits: 80,
         merge_base_commit: { sha: 'mb-2605' },
@@ -370,7 +427,7 @@ test('staging-26.05 PR checks release-26.05 first and deduplicates staging-26.05
 
   assert.deepEqual(
     h.compareCalls.filter((c) => c.startsWith('master...')),
-    [],
+    ['master...head-sha-111'],
   )
   assert.equal(
     h.compareCalls.filter((c) => c.startsWith('staging-26.05...')).length,
@@ -385,6 +442,7 @@ test('wrong base branch (staging PR targeting master) posts review without re-qu
   const h = createHarness({
     baseRef: 'master',
     compareResults: {
+      'release-26.05': distantBranch,
       master: { total_commits: 400, merge_base_commit: { sha: 'mb-master' } },
       staging: { total_commits: 1, merge_base_commit: { sha: 'mb-staging' } },
       'staging-next': {
@@ -467,6 +525,7 @@ test('wrong release branch (master PR targeting release-25.11) falls back to mas
   const h = createHarness({
     baseRef: 'release-25.11',
     compareResults: {
+      'release-26.05': distantBranch,
       'release-25.11': {
         total_commits: 10000,
         merge_base_commit: { sha: 'mb-2511' },
@@ -490,10 +549,9 @@ test('wrong release branch (master PR targeting release-25.11) falls back to mas
 
   await h.run()
 
-  // release-26.05 is not queried because master resolved < 10000 right after release-25.11.
   assert.deepEqual(
     h.compareCalls.filter((c) => c.startsWith('release-26.05...')),
-    [],
+    ['release-26.05...head-sha-111'],
   )
   assert.ok(h.infos.includes('This PR is for NixOS unstable.'))
   assert.ok(h.infos.includes('best candidate: master'))
@@ -508,6 +566,7 @@ test('custom versioned WIP base branch does not query nonexistent release branch
   const h = createHarness({
     baseRef: 'my-feature-99.99',
     compareResults: {
+      'release-26.05': distantBranch,
       'my-feature-99.99': {
         total_commits: 1,
         merge_base_commit: { sha: 'mb-wip' },
@@ -589,31 +648,36 @@ for (const failOn of [
     const h = createHarness({
       baseRef: 'master',
       failOn,
+      branches: ['master', 'staging'],
       compareResults: {
-        master: { total_commits: 1, merge_base_commit: { sha: 'mb-master' } },
-        staging: {
-          total_commits: 10,
-          merge_base_commit: { sha: 'mb-staging' },
-        },
-        'staging-next': {
-          total_commits: 10,
-          merge_base_commit: { sha: 'mb-sn' },
-        },
-        'staging-nixos': {
-          total_commits: 10,
-          merge_base_commit: { sha: 'mb-snx' },
-        },
-        'haskell-updates': {
-          total_commits: 10,
-          merge_base_commit: { sha: 'mb-hu' },
-        },
+        master: { total_commits: 80, merge_base_commit: { sha: 'mb-master' } },
+        staging: { total_commits: 1, merge_base_commit: { sha: 'mb-staging' } },
       },
     })
 
-    await assert.rejects(() => h.run())
+    await assert.rejects(h.run(), new RegExp(`${failOn} failed`))
+    // The mock calls resolve in microtasks. Give pending comparisons a turn
+    // to finish so a review posted after rejection also fails the test.
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(h.createdReviews.length, 0)
+    assert.equal(h.counts.listReviewsCalls, 0)
     assert.equal(h.outputs.mergedSha, undefined)
     assert.equal(h.outputs.targetSha, undefined)
     assert.equal(h.outputs.systems, undefined)
     assert.equal(h.outputs.touched, undefined)
   })
 }
+
+test('a failed file listing also prevents dismissal on a correct target', async () => {
+  const h = createHarness({
+    branches: ['master'],
+    failOn: 'listFiles',
+    compareResults: {
+      master: { total_commits: 1, merge_base_commit: { sha: 'mb-master' } },
+    },
+  })
+
+  await assert.rejects(h.run(), /listFiles failed/)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(h.counts.listReviewsCalls, 0)
+})
