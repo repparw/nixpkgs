@@ -95,57 +95,82 @@ let
       preEvalFile ? "${preEval { inherit evalSystem; }}/result.json",
       # Output the number of assembly instructions executed during evaluation
       countInstructions ? false,
+      # Optional strictly bounded Boehm GC initial heap size per chunk worker
+      # (null, "512m", "768m", or "1g") to reduce early GC cycles without
+      # risking OOM across concurrent workers.
+      gcInitialHeapSize ? "768m",
     }:
     let
-      singleChunk = writeShellScript "single-chunk" ''
-        set -euo pipefail
-        chunkSize=$1
-        myChunk=$2
-        system=$3
-        outputDir=$4
-        preEvalFile=$5
+      allowedGcInitialHeapSizes = [
+        null
+        "512m"
+        "768m"
+        "1g"
+      ];
 
-        # Default is 5, higher values effectively disable the warning.
-        # This randomly breaks Eval.
-        export GC_LARGE_ALLOC_WARN_INTERVAL=1000
+      singleChunk =
+        assert lib.assertMsg (builtins.elem gcInitialHeapSize allowedGcInitialHeapSizes)
+          "gcInitialHeapSize must be one of null, \"512m\", \"768m\", \"1g\", got ${builtins.toJSON gcInitialHeapSize}";
+        writeShellScript "single-chunk" ''
+          set -euo pipefail
+          chunkSize=$1
+          myChunk=$2
+          system=$3
+          outputDir=$4
+          preEvalFile=$5
 
-        export NIX_SHOW_STATS=1
-        export NIX_SHOW_STATS_PATH="$outputDir/stats/$myChunk"
-        echo "Chunk $myChunk on $system start"
-        set +e
-        command time -o "$outputDir/timestats/$myChunk" \
-          -f "Chunk $myChunk on $system done [%MKB max resident, %Es elapsed] %C" \
-          nix-env -f "${nixpkgs}/ci/eval/chunk.nix" \
-          --eval-system "$system" \
-          --option restrict-eval true \
-          --option allow-import-from-derivation false \
-          --query --available \
-          --out-path --json \
-          --meta \
-          --show-trace \
-          --arg chunkSize "$chunkSize" \
-          --arg myChunk "$myChunk" \
-          --arg preEvalFile "$preEvalFile" \
-          --arg systems "[ \"$system\" ]" \
-          --arg includeBroken ${lib.boolToString includeBroken} \
-          --argstr extraNixpkgsConfigJson ${lib.escapeShellArg (builtins.toJSON extraNixpkgsConfig)} \
-          -I ${nixpkgs} \
-          -I "$preEvalFile" \
-          > "$outputDir/result/$myChunk" \
-          2> "$outputDir/stderr/$myChunk"
-        exitCode=$?
-        set -e
-        cat "$outputDir/stderr/$myChunk"
-        cat "$outputDir/timestats/$myChunk"
-        if (( exitCode != 0 )); then
-          echo "Evaluation failed with exit code $exitCode"
-          # This immediately halts all xargs processes
-          kill $PPID
-        elif [[ -s "$outputDir/stderr/$myChunk" ]]; then
-          echo "Nixpkgs on $system evaluated with warnings, aborting"
-          kill $PPID
-        fi
-      '';
+          # Default is 5, higher values effectively disable the warning.
+          # This randomly breaks Eval.
+          export GC_LARGE_ALLOC_WARN_INTERVAL=1000
+          # Limit Boehm GC to a single marker thread per worker to avoid thread
+          # oversubscription across concurrent xargs workers.
+          export GC_MARKERS=1
+          ${lib.optionalString (gcInitialHeapSize != null) ''
+            export GC_INITIAL_HEAP_SIZE=${lib.escapeShellArg gcInitialHeapSize}
+          ''}
+
+          export NIX_SHOW_STATS=1
+          export NIX_SHOW_STATS_PATH="$outputDir/stats/$myChunk"
+          echo "Chunk $myChunk on $system start"
+          set +e
+          command time -o "$outputDir/timestats/$myChunk" \
+            -f "Chunk $myChunk on $system done [%MKB max resident, %Es elapsed] %C" \
+            nix-env -f "${nixpkgs}/ci/eval/chunk.nix" \
+            --eval-system "$system" \
+            --option restrict-eval true \
+            --option allow-import-from-derivation false \
+            --query --available \
+            --out-path --json \
+            --meta \
+            --show-trace \
+            --arg chunkSize "$chunkSize" \
+            --arg myChunk "$myChunk" \
+            --arg preEvalFile "$preEvalFile" \
+            --arg systems "[ \"$system\" ]" \
+            --arg includeBroken ${lib.boolToString includeBroken} \
+            --argstr extraNixpkgsConfigJson ${lib.escapeShellArg (builtins.toJSON extraNixpkgsConfig)} \
+            -I ${nixpkgs} \
+            -I "$preEvalFile" \
+            > "$outputDir/result/$myChunk" \
+            2> "$outputDir/stderr/$myChunk"
+          exitCode=$?
+          set -e
+          cat "$outputDir/stderr/$myChunk"
+          cat "$outputDir/timestats/$myChunk"
+          if (( exitCode != 0 )); then
+            echo "Evaluation failed with exit code $exitCode"
+            # This immediately halts all xargs processes
+            kill $PPID
+          elif [[ -s "$outputDir/stderr/$myChunk" ]]; then
+            echo "Nixpkgs on $system evaluated with warnings, aborting"
+            kill $PPID
+          fi
+          if [[ -s "$outputDir/stats/$myChunk" ]]; then
+            jq -r --arg chunk "$myChunk" --arg system "$system" \
+              '"Chunk \($chunk) on \($system) gc stats [cpu=\((.time.cpu // .cpuTime) | if . != null then "\(.)s" else "n/a" end), gc=\(.time.gc | if . != null then "\(.)s" else "n/a" end), gcFraction=\(.time.gcFraction // "n/a"), cycles=\(.gc.cycles // "n/a"), heapSize=\(.gc.heapSize // "n/a"), totalBytes=\(.gc.totalBytes // "n/a")]"' \
+              "$outputDir/stats/$myChunk"
+          fi
+        '';
     in
     runCommand "nixpkgs-eval-${evalSystem}"
       {
