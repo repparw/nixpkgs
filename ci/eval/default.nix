@@ -261,8 +261,8 @@ let
           cp "$chunkOutputDirs"/allowed/instructions $out/${evalSystem}/instructions
         fi
 
-        cat "$chunkOutputDirs"/*/result/* | jq -s 'add | map_values(.outputs)' > $out/${evalSystem}/paths.json
-        cat "$chunkOutputDirs"/*/result/* | jq -s 'add | map_values(.meta)' > $out/${evalSystem}/meta.json
+        command time -f "Merge chunk results [%E elapsed]" \
+          bash ${./merge-chunk-results.sh} "$chunkOutputDirs" "$out/${evalSystem}" "$cores"
       '';
 
   diff = callPackage ./diff.nix { };
