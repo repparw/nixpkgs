@@ -261,7 +261,7 @@ jobs:
       - name: Check out the PR at the target commit
         uses: $/.github/actions/checkout
         with:
-          merged-as-untrusted-at: ${{ inputs.mergedSha }}
+          fetch-only: ${{ inputs.mergedSha }}
           target-as-trusted-at: ${{ inputs.targetSha }}
 
       - name: Download output paths and eval stats for all systems
