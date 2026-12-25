@@ -2,6 +2,11 @@
 rec {
   inherit (lib) uniqueStrings;
 
+  # Keep in sync with the definition sites of NixOS meta.maintainers and meta.teams.
+  isModuleFile =
+    file:
+    lib.hasPrefix "nixos/" file || lib.hasPrefix "modules/" file || lib.hasPrefix "lib/modules/" file;
+
   /*
     Converts a `packagePlatformPath` into a `packagePlatformAttr`
 

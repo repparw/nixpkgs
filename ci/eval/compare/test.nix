@@ -1,6 +1,7 @@
 {
   pkgs ? import ../../.. {
-    config = { };
+    system = "x86_64-linux";
+    config.allowAliases = false;
     overlays = [ ];
   },
   lib ? pkgs.lib,
@@ -189,79 +190,122 @@ let
         ];
       };
     };
+    testModuleFileCoverage = {
+      expr =
+        let
+          meta = (pkgs.nixos { }).config.meta;
+          root = toString ../../.. + "/";
+          files = map (lib.removePrefix root) (builtins.attrNames (meta.maintainers // meta.teams));
+        in
+        lib.filter (file: !utils.isModuleFile file) files;
+      expected = [ ];
+    };
+    testPackageOnly = {
+      expr = fun {
+        pkgs =
+          (mockPkgs {
+            packages = [
+              [ "z" ]
+              [ "a" ]
+            ];
+          })
+          // {
+            nixos = throw "Package-only changes should not evaluate NixOS";
+          };
+        changedFiles = [
+          "z"
+          "a"
+        ];
+        affectedAttrPaths = [
+          [ "z" ]
+          [ "a" ]
+          [ "z" ]
+        ];
+      };
+      expected = {
+        packages = [
+          [ "z" ]
+          [ "a" ]
+        ];
+        teams."100" = [ { attrPath = [ "z" ]; } ];
+        teams."101" = [ { attrPath = [ "a" ]; } ];
+        users."0" = [ { attrPath = [ "z" ]; } ];
+        users."1" = [ { attrPath = [ "a" ]; } ];
+      };
+    };
     testModuleMaintainers = {
       expr = fun {
         pkgs = mockPkgs {
-          modules = [ "a" ];
+          modules = [ "nixos/a" ];
         };
-        changedFiles = [ "a" ];
+        changedFiles = [ "nixos/a" ];
         affectedAttrPaths = [ ];
       };
       expected = {
         packages = [ ];
         teams."100" = [
-          { file = "a"; }
+          { file = "nixos/a"; }
         ];
         users."0" = [
-          { file = "a"; }
+          { file = "nixos/a"; }
         ];
       };
     };
     testModuleMaintainersNonGithub = {
       expr = fun {
         pkgs = mockPkgs {
-          modules = [ "a" ];
+          modules = [ "nixos/a" ];
           githubTeams = false;
         };
-        changedFiles = [ "a" ];
+        changedFiles = [ "nixos/a" ];
         affectedAttrPaths = [ ];
       };
       expected = {
         packages = [ ];
         teams = { };
         users."100" = [
-          { file = "a"; }
+          { file = "nixos/a"; }
         ];
         users."0" = [
-          { file = "a"; }
+          { file = "nixos/a"; }
         ];
       };
     };
     testDirectoryModuleMaintainers = {
       expr = fun {
         pkgs = mockPkgs {
-          modules = [ "a" ];
+          modules = [ "nixos/a" ];
         };
-        changedFiles = [ "a/default.nix" ];
+        changedFiles = [ "nixos/a/default.nix" ];
         affectedAttrPaths = [ ];
       };
       expected = {
         packages = [ ];
         teams."100" = [
-          { file = "a/default.nix"; }
+          { file = "nixos/a/default.nix"; }
         ];
         users."0" = [
-          { file = "a/default.nix"; }
+          { file = "nixos/a/default.nix"; }
         ];
       };
     };
     testDirectoryModuleMaintainersNonGithub = {
       expr = fun {
         pkgs = mockPkgs {
-          modules = [ "a" ];
+          modules = [ "nixos/a" ];
           githubTeams = false;
         };
-        changedFiles = [ "a/default.nix" ];
+        changedFiles = [ "nixos/a/default.nix" ];
         affectedAttrPaths = [ ];
       };
       expected = {
         packages = [ ];
         teams = { };
         users."100" = [
-          { file = "a/default.nix"; }
+          { file = "nixos/a/default.nix"; }
         ];
         users."0" = [
-          { file = "a/default.nix"; }
+          { file = "nixos/a/default.nix"; }
         ];
       };
     };
@@ -269,40 +313,40 @@ let
       expr = fun {
         pkgs = mockPkgs {
           modules = [
-            "a"
-            "a/default.nix"
+            "nixos/a"
+            "nixos/a/default.nix"
           ];
         };
-        changedFiles = [ "a/default.nix" ];
+        changedFiles = [ "nixos/a/default.nix" ];
         affectedAttrPaths = [ ];
       };
       expected = {
         packages = [ ];
         teams."100" = [
-          { file = "a/default.nix"; }
+          { file = "nixos/a/default.nix"; }
         ];
         teams."101" = [
-          { file = "a/default.nix"; }
+          { file = "nixos/a/default.nix"; }
         ];
         users."0" = [
-          { file = "a/default.nix"; }
+          { file = "nixos/a/default.nix"; }
         ];
         users."1" = [
-          { file = "a/default.nix"; }
+          { file = "nixos/a/default.nix"; }
         ];
       };
     };
     testDirectoryModuleUnrelatedFiles = {
       expr = fun {
         pkgs = mockPkgs {
-          modules = [ "a" ];
+          modules = [ "nixos/a" ];
         };
         changedFiles = [
-          "a/doc.md"
-          "a/helper.nix"
-          "a/sub/default.nix"
-          "ab/default.nix"
-          "a/default.nix.bak"
+          "nixos/a/doc.md"
+          "nixos/a/helper.nix"
+          "nixos/a/sub/default.nix"
+          "nixos/ab/default.nix"
+          "nixos/a/default.nix.bak"
         ];
         affectedAttrPaths = [ ];
       };
