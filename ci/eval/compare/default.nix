@@ -5,47 +5,8 @@
   runCommand,
   writeText,
   python3,
-  stdenvNoCC,
-  makeWrapper,
   codeowners,
 }:
-let
-  python = python3.withPackages (ps: [
-    ps.numpy
-    ps.pandas
-    ps.scipy
-    ps.tabulate
-  ]);
-
-  cmp-stats = stdenvNoCC.mkDerivation {
-    pname = "cmp-stats";
-    version = lib.trivial.release;
-
-    dontUnpack = true;
-
-    nativeBuildInputs = [ makeWrapper ];
-
-    installPhase = ''
-      runHook preInstall
-
-      mkdir -p $out/share/cmp-stats
-
-      cp ${./cmp-stats.py} "$out/share/cmp-stats/cmp-stats.py"
-
-      makeWrapper ${python.interpreter} "$out/bin/cmp-stats" \
-          --add-flags "$out/share/cmp-stats/cmp-stats.py"
-
-      runHook postInstall
-    '';
-
-    meta = {
-      description = "Performance comparison of Nix evaluation statistics";
-      license = lib.licenses.mit;
-      mainProgram = "cmp-stats";
-      maintainers = with lib.maintainers; [ philiptaron ];
-    };
-  };
-in
 {
   combinedDir,
   touchedFilesJson,
@@ -215,7 +176,6 @@ runCommand "compare"
     # Don't depend on -dev outputs to reduce closure size for CI.
     nativeBuildInputs = map lib.getBin [
       jq
-      cmp-stats
       codeowners
     ];
     users = builtins.toJSON users;
@@ -264,7 +224,7 @@ runCommand "compare"
       echo
     } >> $out/step-summary.md
 
-    cmp-stats --explain ${combined}/before/stats ${combined}/after/stats >> $out/step-summary.md
+    ${python3.interpreter} ${./cmp-stats.py} --explain ${combined}/before/stats ${combined}/after/stats >> $out/step-summary.md
 
     jq -r '.[]' "${touchedFilesJson}" > ./touched-files
     readarray -t touchedFiles < ./touched-files
