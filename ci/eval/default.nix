@@ -195,6 +195,8 @@ let
           local chunkOutputDir=$1
           local preEvalFile=$2
 
+          mkdir -p "$chunkOutputDir"/{result,stats,timestats,stderr}
+
           local attrCount=$(jq '.paths | length' "$preEvalFile")
           echo "Attribute count: $attrCount"
           echo "Chunk size: $chunkSize"
@@ -207,16 +209,26 @@ let
             seq_end=0
           ''}
 
-          mkdir -p "$chunkOutputDir"/{result,stats,timestats,stderr}
+          ${
+            if quickTest then
+              ''seq -w 0 "$seq_end" > "$chunkOutputDir/chunk-order"''
+            else
+              ''
+                jq -r -f ${./order-chunks.jq} \
+                  --argjson chunkSize "$chunkSize" \
+                  --argjson cores "$cores" \
+                  "$preEvalFile" > "$chunkOutputDir/chunk-order"
+              ''
+          }
 
           runAllChunks() {
-            seq -w 0 "$seq_end" |
-              xargs -I{} -P"$cores" \
-              ${singleChunk} "$chunkSize" {} "$evalSystem" "$chunkOutputDir" "$preEvalFile"
+            xargs -I{} -P"$cores" \
+              ${singleChunk} "$chunkSize" {} "$evalSystem" "$chunkOutputDir" "$preEvalFile" \
+              < "$chunkOutputDir/chunk-order"
           }
 
           if [[ -n "$countInstructions" ]]; then
-            export seq_end cores chunkSize evalSystem chunkOutputDir preEvalFile
+            export cores chunkSize evalSystem chunkOutputDir preEvalFile
             export -f runAllChunks
             perf stat \
               --event instructions:u --field-separator , --output "$chunkOutputDir"/perf-output-file \
