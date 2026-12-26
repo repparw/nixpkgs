@@ -96,9 +96,10 @@ let
       # Output the number of assembly instructions executed during evaluation
       countInstructions ? false,
       # Optional strictly bounded Boehm GC initial heap size per chunk worker
-      # (null, "512m", "768m", or "1g") to reduce early GC cycles without
-      # risking OOM across concurrent workers.
-      gcInitialHeapSize ? "768m",
+      # (null, "512m", "768m", or "1g"). Defaults to null (evaluator default)
+      # to avoid increasing aggregate memory/swap pressure across concurrent
+      # workers at production chunk sizes.
+      gcInitialHeapSize ? null,
     }:
     let
       allowedGcInitialHeapSizes = [
