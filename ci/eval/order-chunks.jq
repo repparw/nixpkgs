@@ -2,9 +2,10 @@
 #
 # Keeping the original fixed-size chunk boundaries preserves nix-env's
 # per-process deduplication of shared derivations so diff.nix does not report
-# false package diffs. Ordering whole chunks by prefix weight starts the
-# heaviest chunk immediately (reducing tail latency) while interleaving heavy
-# and light chunks across `$cores` workers (reducing concurrent peak RSS).
+# false package diffs. Using content-derived prefix weights to drive a
+# ramp-staggered memory-aware LPT schedule starts heavy and light chunks
+# together at t = 0 (staggering RSS ramps) and paces remaining heavy chunks
+# against active normalized RSS load while keeping heavy chunks out of the tail.
 #
 # Inputs:
 #   .paths: ordered array of attribute path arrays (from ci/eval/pre-eval.nix)
@@ -14,6 +15,10 @@
 # Output:
 #   Zero-padded chunk IDs matching `seq -w 0 (chunkCount - 1)`, one per line
 #   when invoked with `jq -r`.
+
+def rss_cap_per_active: 1.30;
+def light_rss_mult: 0.95;
+def dur_cap_mult: 1.60;
 
 def attr_weight:
   if length == 1 then
@@ -56,35 +61,61 @@ def pad_id($width):
   | ($width - ($s | length)) as $pad
   | if $pad > 0 then ("0" * $pad) + $s else $s end;
 
-def interleave($sorted; $c):
-  if $c <= 1 or ($sorted | length) <= 2 then
-    $sorted
+def pick_next($remaining; $activeRss; $rssCap):
+  if $activeRss > $rssCap then
+    ($remaining | map(select(.rss <= light_rss_mult))) as $light
+    | if ($light | length) > 0 then
+        ($light | sort_by([-.dur, -.rss, .idx]) | .[0])
+      else
+        ($remaining | sort_by([-.dur, -.rss, .idx]) | .[0])
+      end
   else
-    {
-      lo: 0,
-      hi: (($sorted | length) - 1),
-      out: []
-    }
-    | until(.lo > .hi;
-        if (.hi - .lo + 1) <= $c then
-          # Final wave: emit remaining chunks heaviest-first so the lightest finishes last.
-          .out += $sorted[.lo : (.hi + 1)]
-          | .lo = .hi + 1
-        else
-          # Emit 1 heavy chunk followed by ($c - 1) lightest chunks.
-          .out += [$sorted[.lo]]
-          | .lo += 1
-          | reduce range(0; $c - 1) as $_ (.;
-              if .lo <= .hi then
-                .out += [$sorted[.hi]] | .hi -= 1
-              else
-                .
-              end
-            )
-        end
-      )
-    | .out
+    ($remaining | sort_by([-.dur, -.rss, .idx]) | .[0])
   end;
+
+def schedule($chunks; $effCores):
+  ($chunks | length) as $m
+  | if $m <= 1 then
+      $chunks | map(.idx)
+    elif $effCores <= 1 or $m < $effCores then
+      $chunks | sort_by([-.dur, -.rss, .idx]) | map(.idx)
+    else
+      ([2, (($effCores / 2) | floor)] | min) as $kShort
+      | ([2, ($effCores - $kShort)] | min) as $kLong
+      | (rss_cap_per_active * ([1, ($effCores - 1)] | max)) as $rssCap
+      | ($chunks | sort_by([-.dur, -.rss, .idx]) | .[:$kLong]) as $initLong
+      | ($initLong | map(.idx)) as $longIds
+      | ($chunks | map(select(.idx as $i | $longIds | index($i) | not))) as $afterLong
+      | ($afterLong | sort_by([.dur, .rss, .idx]) | .[:$kShort]) as $initShort
+      | ($initShort | map(.idx)) as $shortIds
+      | ($afterLong | map(select(.idx as $i | $shortIds | index($i) | not))) as $rem0
+      | ($initLong + $initShort) as $initWave
+      | {
+          order: ($initWave | map(.idx)),
+          workers: ($initWave | map({ finish: .dur, idx: .idx, rss: .rss })),
+          remaining: $rem0
+        }
+      | until(
+          (.workers | length) >= $effCores or (.remaining | length) == 0;
+          ((.workers | map(.rss) | add) // 0) as $activeRss
+          | pick_next(.remaining; $activeRss; $rssCap) as $nxt
+          | .order += [$nxt.idx]
+          | .workers += [{ finish: $nxt.dur, idx: $nxt.idx, rss: $nxt.rss }]
+          | .remaining |= map(select(.idx != $nxt.idx))
+        )
+      | until(
+          (.remaining | length) == 0;
+          (.workers | sort_by([.finish, .idx])) as $sorted
+          | $sorted[0].finish as $t
+          | $sorted[1:] as $active
+          | (($active | map(.rss) | add) // 0) as $activeRss
+          | pick_next(.remaining; $activeRss; $rssCap) as $nxt
+          | .order += [$nxt.idx]
+          | .workers = ($active + [{ finish: ($t + $nxt.dur), idx: $nxt.idx, rss: $nxt.rss }])
+          | .remaining |= map(select(.idx != $nxt.idx))
+        )
+      | .order
+    end;
 
 (if ($cores | type) == "number" and $cores >= 1 then ($cores | floor) else 1 end) as $workers
 | .paths as $paths
@@ -98,12 +129,14 @@ def interleave($sorted; $c):
         range(0; $chunkCount) as $c
         | ($c * $chunkSize) as $start
         | (if ($start + $chunkSize) < $n then ($start + $chunkSize) else $n end) as $end
-        | {
-            idx: $c,
-            weight: (reduce range($start; $end) as $i (0; . + ($paths[$i] | attr_weight)))
-          }
-      ]
-    | sort_by([-.weight, .idx])
-    | interleave(.; $workers)
-    | .[].idx | pad_id($width)
+        | (reduce range($start; $end) as $i (0; . + ($paths[$i] | attr_weight))) as $w
+        | { idx: $c, sw: ($w | sqrt) }
+      ] as $raw
+    | ((($raw | map(.sw) | add) / $chunkCount) | if . > 0 then . else 1 end) as $meanSw
+    | ($raw | map(
+        (.sw / $meanSw) as $rss
+        | { idx: .idx, rss: $rss, dur: ([$rss, dur_cap_mult] | min) }
+      )) as $chunks
+    | schedule($chunks; $workers)[]
+    | pad_id($width)
   end
