@@ -62,12 +62,15 @@ rec {
   };
 
   # CI jobs
-  compare-stats-tests = pkgs.runCommand "compare-stats-tests" { } ''
-    cp ${./eval/compare/cmp-stats.py} cmp-stats.py
-    cp ${./eval/compare/test_cmp_stats.py} test_cmp_stats.py
-    ${pkgs.python3.interpreter} -I test_cmp_stats.py
-    touch "$out"
-  '';
+  compare-tests =
+    let
+      failures = (import ./eval/compare/test.nix { inherit (pkgs) lib; }).result;
+    in
+    assert pkgs.lib.assertMsg (failures == [ ]) "Compare tests failed: ${builtins.toJSON failures}";
+    pkgs.runCommand "compare-tests" { } ''
+      ${pkgs.python3.interpreter} -I ${./eval/compare}/test_cmp_stats.py
+      touch "$out"
+    '';
 
   lib-tests = import ../lib/tests/release.nix { inherit pkgs; };
   # The lib tests may assert on specific error messages which are

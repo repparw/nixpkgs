@@ -33,13 +33,6 @@ jobs:
 
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
 
-      # Eval / compare runs the target's code. Check the merge commit's module paths here.
-      - name: Test maintainer lookups
-        run: |
-          nix-instantiate --eval --strict --json "$(realpath nixpkgs/untrusted/ci/eval/compare/test.nix)" \
-            --arg lib 'import ./nixpkgs/untrusted-pinned/lib' -A result \
-            | jq -e 'if . == [] then true else error(tostring) end'
-
       # TODO: Figure out how to best enable caching for the treefmt job. Cachix won't work well,
       # because the cache would be invalidated on every commit - treefmt checks every file.
       # Maybe we can cache treefmt's eval-cache somehow.
@@ -61,8 +54,8 @@ jobs:
           fi
 
       # Eval / compare uses the trusted target, so test the candidate in the sandbox here.
-      - name: Test the evaluation statistics report
-        run: nix-build nixpkgs/untrusted/ci --arg nixpkgs ./nixpkgs/untrusted-pinned -A compare-stats-tests --no-out-link
+      - name: Test evaluation comparison
+        run: nix-build nixpkgs/untrusted/ci --arg nixpkgs ./nixpkgs/untrusted-pinned -A compare-tests --no-out-link
 
   parse:
     runs-on: ubuntu-24.04-arm
