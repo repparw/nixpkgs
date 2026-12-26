@@ -62,6 +62,16 @@ rec {
   };
 
   # CI jobs
+  compare-tests =
+    let
+      failures = (import ./eval/compare/test.nix { inherit (pkgs) lib; }).result;
+    in
+    assert pkgs.lib.assertMsg (failures == [ ]) "Compare tests failed: ${builtins.toJSON failures}";
+    pkgs.runCommand "compare-tests" { } ''
+      ${pkgs.python3.interpreter} -I ${./eval/compare}/test_cmp_stats.py
+      touch "$out"
+    '';
+
   lib-tests = import ../lib/tests/release.nix { inherit pkgs; };
   # The lib tests may assert on specific error messages which are
   # implementation-defined. Run them under Lix too so that nixpkgs do not
