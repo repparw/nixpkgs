@@ -200,12 +200,6 @@ let
           local attrCount=$(jq '.paths | length' "$preEvalFile")
           echo "Attribute count: $attrCount"
           echo "Chunk size: $chunkSize"
-
-          if (( attrCount == 0 )); then
-            echo "Chunk count: 0"
-            return 0
-          fi
-
           # Same as `attrCount / chunkSize` but rounded up
           local chunkCount=$(( (attrCount - 1) / chunkSize + 1 ))
           echo "Chunk count: $chunkCount"

@@ -90,7 +90,7 @@ def interleave($sorted; $c):
 | .paths as $paths
 | ($paths | length) as $n
 | if $n == 0 then
-    empty
+    "0"
   else
     ((($n - 1) - (($n - 1) % $chunkSize)) / $chunkSize + 1) as $chunkCount
     | (((($chunkCount - 1) | tostring)) | length) as $width
