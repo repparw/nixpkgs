@@ -1,13 +1,10 @@
 import argparse
 import json
-import numpy as np
-import os
-import pandas as pd
+import math
 
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from scipy.stats import ttest_rel
-from tabulate import tabulate
+from statistics import fmean
 from typing import Final
 
 
@@ -131,67 +128,6 @@ METRIC_EXPLANATION_FOOTNOTE: Final[str] = """
 
 
 @dataclass(frozen=True)
-class PairwiseTestResults:
-    updated: pd.DataFrame
-    equivalent: pd.DataFrame
-
-    @staticmethod
-    def tabulate(table, headers) -> str:
-        return tabulate(
-            table, headers, tablefmt="github", floatfmt=".4f", missingval="-"
-        )
-
-    def updated_to_markdown(self, explain: bool) -> str:
-        assert not self.updated.empty
-        # Header (get column names and format them)
-        return self.tabulate(
-            headers=[str(column) for column in self.updated.columns],
-            table=[
-                [
-                    # The metric acts as its own footnote name
-                    metric_table_name(row["metric"], explain),
-                    # Check for no change and NaN in p_value/t_stat
-                    *[
-                        None if np.isnan(val) or np.allclose(val, 0) else val
-                        for val in row[1:]
-                    ],
-                ]
-                for _, row in self.updated.iterrows()
-            ],
-        )
-
-    def equivalent_to_markdown(self, explain: bool) -> str:
-        assert not self.equivalent.empty
-        return self.tabulate(
-            headers=[str(column) for column in self.equivalent.columns],
-            table=[
-                [
-                    # The metric acts as its own footnote name
-                    metric_table_name(row["metric"], explain),
-                    row["value"],
-                ]
-                for _, row in self.equivalent.iterrows()
-            ],
-        )
-
-    def to_markdown(self, explain: bool) -> str:
-        result = ""
-
-        if not self.equivalent.empty:
-            result += "## Unchanged values\n\n"
-            result += self.equivalent_to_markdown(explain)
-
-        if not self.updated.empty:
-            result += ("\n\n" if result else "") + "## Updated values\n\n"
-            result += self.updated_to_markdown(explain)
-
-        if explain:
-            result += METRIC_EXPLANATION_FOOTNOTE
-
-        return result
-
-
-@dataclass(frozen=True)
 class Equivalent:
     metric: str
     value: float
@@ -212,7 +148,138 @@ class ComparisonWithPValue(Comparison):
     t_stat: float
 
 
-def metric_sort_key(name: str) -> str:
+def student_t_p_value(t: float, df: int) -> float:
+    """Two-sided Student's t probability for positive integer degrees of freedom."""
+    # The probability is the regularized incomplete beta I_x(df/2, 1/2),
+    # x = df / (df + t²). Start at a = 1/2 or 1, then use
+    # I_x(a+1,b) = I_x(a,b) - x^a (1-x)^b / (a B(a,b)).
+    # This finite recurrence takes one step per two paired chunks.
+    if math.isinf(t):
+        return 0.0
+    t = abs(t)
+    root = math.sqrt(df)
+    radius = math.hypot(root, t)
+    sine, cosine = t / radius, root / radius
+    if df % 2:
+        p = 2 / math.pi * math.atan2(root, t)
+        term = 2 / math.pi * sine * cosine
+    else:
+        p = 1 - sine
+        term = sine * cosine**2 / 2
+
+    for d in range(1 if df % 2 else 2, df, 2):
+        p -= term
+        term *= cosine**2 * (d + 1) / (d + 2)
+    return max(p, 0.0)  # Roundoff in the far tail.
+
+
+def paired_test(diffs: list[float], mean_diff: float) -> tuple[float, float]:
+    """Return the two-sided p-value and signed t statistic for paired changes."""
+    if not math.isfinite(mean_diff):
+        return math.nan, math.nan
+    df = len(diffs) - 1
+    # Float multiplication gives infinity on overflow, as in the original
+    # NumPy variance calculation. Exponentiation raises OverflowError.
+    deviations = (d - mean_diff for d in diffs)
+    error = math.sqrt(mean([x * x for x in deviations]) / df)
+    if error == 0:
+        if mean_diff == 0:
+            return math.nan, math.nan
+        return 0.0, math.copysign(math.inf, mean_diff)
+    t = mean_diff / error
+    return student_t_p_value(t, df), t
+
+
+def percentage(diff: float, before: float) -> float:
+    if before == 0:
+        if diff == 0 or math.isnan(diff):
+            return math.nan
+        return math.copysign(math.inf, diff * math.copysign(1, before))
+    return 100 * diff / before
+
+
+def float_sum(values: list[float]) -> float:
+    """Preserve NumPy's pairwise sum order at four-decimal rounding boundaries."""
+    # Longer arrays split recursively at a multiple of eight. Within each
+    # block, accumulate eight partial sums before adding any trailing samples.
+    n = len(values)
+    if n > 128:
+        mid = (n // 2) // 8 * 8
+        return float_sum(values[:mid]) + float_sum(values[mid:])
+
+    stop = n - n % 8
+    total = 0.0
+    if stop:
+        partials = list(map(float, values[:8]))
+        for i in range(8, stop):
+            partials[i % 8] += values[i]
+        a, b, c, d, e, f, g, h = partials
+        total = ((a + b) + (c + d)) + ((e + f) + (g + h))
+    for value in values[stop:]:
+        total += value
+    return total
+
+
+def mean(values: list[float]) -> float:
+    if all(isinstance(value, int) for value in values):
+        return fmean(values)
+    return float_sum(values) / len(values)
+
+
+def markdown_table(headers: list[str], rows: list[list]) -> str:
+    """Render the GitHub table with the previous decimal alignment and padding."""
+    columns = []
+    separators = []
+    for header, values in zip(headers, zip(*rows, strict=True), strict=True):
+        numeric = header != "metric" and any(v is not None for v in values)
+        align = str.rjust if numeric else str.ljust
+        fmt = ".4f" if any(isinstance(v, float) for v in values) else ""
+        cells = ["-" if v is None else format(v, fmt) for v in values]
+        # Align dashes and infinities with the integer part of decimal values.
+        if numeric and any("." in cell for cell in cells):
+            cells = [cell if "." in cell else cell + "     " for cell in cells]
+        width = max(len(header) + 2, max(map(len, cells)))
+        columns.append([align(cell, width) for cell in [header, *cells]])
+        separators.append("-" * (width + 2))
+
+    lines = ["| " + " | ".join(row) + " |" for row in zip(*columns)]
+    lines.insert(1, "|" + "|".join(separators) + "|")
+    return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class PairwiseTestResults:
+    updated: list[Comparison]
+    equivalent: list[Equivalent]
+
+    def to_markdown(self, explain: bool) -> str:
+        sections = []
+        for title, records in [
+            ("Unchanged values", self.equivalent),
+            ("Updated values", self.updated),
+        ]:
+            if not records:
+                continue
+            # Single-sample metrics lack p_value and t_stat.
+            data = [asdict(record) for record in records]
+            headers = list(max(data, key=len))
+            rows = []
+            for record in data:
+                row = [metric_table_name(record["metric"], explain)]
+                for key in headers[1:]:
+                    value = record.get(key, math.nan)
+                    if key != "value" and (math.isnan(value) or abs(value) <= 1e-8):
+                        value = None
+                    row.append(value)
+                rows.append(row)
+            sections.append(f"## {title}\n\n" + markdown_table(headers, rows))
+        result = "\n\n".join(sections)
+        if explain:
+            result += METRIC_EXPLANATION_FOOTNOTE
+        return result
+
+
+def metric_sort_key(name: str) -> tuple[int, str]:
     if name in ("time.cpu", "time.gc", "time.gcFraction"):
         return (1, name)
     elif name.startswith("gc"):
@@ -253,38 +320,25 @@ def perform_pairwise_tests(
         if len(before_vals) == 0:
             continue
 
-        before_arr = np.array(before_vals)
-        after_arr = np.array(after_vals)
-
-        diff = after_arr - before_arr
-
-        # If there's no difference, add it all to the equivalent output.
-        if np.allclose(diff, 0):
+        diff = [a - b for a, b in zip(after_vals, before_vals)]
+        # np.allclose(diff, 0) uses only the absolute tolerance.
+        if all(abs(d) <= 1e-8 for d in diff):
             equivalent.append(Equivalent(metric=key, value=before_vals[0]))
-        else:
-            pct_change = 100 * diff / before_arr
+            continue
 
-            result = Comparison(
-                metric=key,
-                mean_before=np.mean(before_arr),
-                mean_after=np.mean(after_arr),
-                mean_diff=np.mean(diff),
-                mean_pct_change=np.mean(pct_change),
-            )
+        result = Comparison(
+            metric=key,
+            mean_before=mean(before_vals),
+            mean_after=mean(after_vals),
+            mean_diff=mean(diff),
+            mean_pct_change=mean([percentage(d, b) for d, b in zip(diff, before_vals)]),
+        )
+        if len(diff) > 1:
+            p_value, t_stat = paired_test(diff, result.mean_diff)
+            result = ComparisonWithPValue(**asdict(result), p_value=p_value, t_stat=t_stat)
+        updated.append(result)
 
-            # If there are enough values to perform a t-test, do so.
-            if len(before_vals) > 1:
-                t_stat, p_val = ttest_rel(after_arr, before_arr)
-                result = ComparisonWithPValue(
-                    **asdict(result), p_value=p_val, t_stat=t_stat
-                )
-
-            updated.append(result)
-
-    return PairwiseTestResults(
-        updated=pd.DataFrame(map(asdict, updated)),
-        equivalent=pd.DataFrame(map(asdict, equivalent)),
-    )
+    return PairwiseTestResults(updated, equivalent)
 
 
 def main():
@@ -309,8 +363,7 @@ def main():
     before_metrics = load_all_metrics(before_stats)
     after_metrics = load_all_metrics(after_stats)
     pairwise_test_results = perform_pairwise_tests(before_metrics, after_metrics)
-    markdown_table = pairwise_test_results.to_markdown(explain=options.explain)
-    print(markdown_table)
+    print(pairwise_test_results.to_markdown(explain=options.explain))
 
 
 if __name__ == "__main__":
