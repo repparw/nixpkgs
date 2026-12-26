@@ -168,7 +168,8 @@ let
           if [[ -s "$outputDir/stats/$myChunk" ]]; then
             jq -r --arg chunk "$myChunk" --arg system "$system" \
               '"Chunk \($chunk) on \($system) gc stats [cpu=\((.time.cpu // .cpuTime) | if . != null then "\(.)s" else "n/a" end), gc=\(.time.gc | if . != null then "\(.)s" else "n/a" end), gcFraction=\(.time.gcFraction // "n/a"), cycles=\(.gc.cycles // "n/a"), heapSize=\(.gc.heapSize // "n/a"), totalBytes=\(.gc.totalBytes // "n/a")]"' \
-              "$outputDir/stats/$myChunk"
+              "$outputDir/stats/$myChunk" \
+              || echo "Chunk $myChunk on $system gc stats unavailable"
           fi
         '';
     in
