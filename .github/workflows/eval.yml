@@ -477,27 +477,27 @@ jobs:
             --arg chunkSize 8000 \
             --argstr nixPath "nixVersions.latest")
 
-          targetSubstituted=false
+          targetReady=false
           # Try to fetch this from Cachix a few times, for up to 30 seconds. This avoids running Eval
           # twice in the Merge Queue, when a later item finishes Eval at the merge commit earlier.
-          # shellcheck disable=SC2016
-          if "$RUNNER_TEMP/cgroup-v2-wrap.sh" target-substitute bash -c '
-            for _i in {1..6}; do
-              # Using --max-jobs 0 will cause nix-build to fail if this can'\''t be substituted from cachix.
-              if nix-build "$1" --max-jobs 0; then
-                exit 0
-              fi
-              sleep 5
-            done
-            exit 1
-          ' _ "$TARGET_DRV"; then
-            targetSubstituted=true
+          if "$RUNNER_TEMP/cgroup-v2-wrap.sh" target-poll bash -s -- "$TARGET_DRV" <<'POLL'
+          for _i in {1..6}; do
+            # Using --max-jobs 0 will cause nix-build to fail if this can't be substituted from cachix.
+            if nix-build "$1" --max-jobs 0; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
+          POLL
+          then
+            targetReady=true
           fi
 
           # Either fetches from Cachix or runs Eval itself. The fallback is required
           # for pull requests into wip-branches without merge queue.
-          if [[ "$targetSubstituted" == true ]]; then
-            "$RUNNER_TEMP/cgroup-v2-wrap.sh" target-cache-hit \
+          if [[ "$targetReady" == true ]]; then
+            "$RUNNER_TEMP/cgroup-v2-wrap.sh" target-ready \
               nix-build "$TARGET_DRV" --out-link target
           else
             "$RUNNER_TEMP/cgroup-v2-wrap.sh" target \
