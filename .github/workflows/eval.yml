@@ -197,16 +197,263 @@ jobs:
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN_GHA }}
           pushFilter: '(-source|-single-chunk)$'
 
+      - name: Prepare cgroup v2 memory telemetry wrapper
+        run: |
+          cat <<'EOF' > "$RUNNER_TEMP/cgroup-v2-wrap.sh"
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          label=$1
+          shift
+
+          resolve_cgroup_v2_dir() {
+            if [[ -n "${CGROUP_V2_DIR:-}" ]]; then
+              if [[ -d "$CGROUP_V2_DIR" ]] && { [[ -r "$CGROUP_V2_DIR/memory.current" ]] || [[ -r "$CGROUP_V2_DIR/memory.stat" ]]; }; then
+                printf '%s\n' "$CGROUP_V2_DIR"
+              fi
+              return 0
+            fi
+            if [[ -d /sys/fs/cgroup/system.slice/nix-daemon.service ]] && { [[ -r /sys/fs/cgroup/system.slice/nix-daemon.service/memory.current ]] || [[ -r /sys/fs/cgroup/system.slice/nix-daemon.service/memory.stat ]]; }; then
+              printf '%s\n' "/sys/fs/cgroup/system.slice/nix-daemon.service"
+              return 0
+            fi
+            if [[ ! -d /sys/fs/cgroup ]]; then
+              return 0
+            fi
+            local rel=""
+            if [[ -r /proc/self/cgroup ]]; then
+              rel=$(awk -F: '$1 == "0" && $2 == "" { print $3; exit }' /proc/self/cgroup 2>/dev/null || true)
+            fi
+            local candidate="/sys/fs/cgroup"
+            if [[ -n "$rel" && "$rel" != "/" ]]; then
+              candidate="/sys/fs/cgroup${rel}"
+            fi
+            if [[ -d "$candidate" ]] && { [[ -r "$candidate/memory.current" ]] || [[ -r "$candidate/memory.stat" ]]; }; then
+              printf '%s\n' "$candidate"
+            elif [[ -r /sys/fs/cgroup/memory.current ]] || [[ -r /sys/fs/cgroup/memory.stat ]]; then
+              printf '%s\n' "/sys/fs/cgroup"
+            fi
+          }
+
+          read_cgroup_uint() {
+            local path=$1
+            local val=""
+            if [[ -r "$path" ]] && read -r val < "$path" && [[ "$val" =~ ^[0-9]+$ ]]; then
+              printf '%s' "$val"
+            else
+              printf 'null'
+            fi
+          }
+
+          read_cgroup_v2_snapshot() {
+            local cgDir=$1
+            local currentBytes peakBytes swapCurrentBytes swapPeakBytes
+            local anonBytes=null fileBytes=null shmemBytes=null
+            local pressureJson=null eventsJson=null
+
+            currentBytes=$(read_cgroup_uint "$cgDir/memory.current")
+            peakBytes=$(read_cgroup_uint "$cgDir/memory.peak")
+            swapCurrentBytes=$(read_cgroup_uint "$cgDir/memory.swap.current")
+            swapPeakBytes=$(read_cgroup_uint "$cgDir/memory.swap.peak")
+
+            if [[ -r "$cgDir/memory.stat" ]]; then
+              read -r anonBytes fileBytes shmemBytes < <(
+                awk '
+                  BEGIN { a = "null"; f = "null"; s = "null" }
+                  $1 == "anon" && $2 ~ /^[0-9]+$/ { a = $2 }
+                  $1 == "file" && $2 ~ /^[0-9]+$/ { f = $2 }
+                  $1 == "shmem" && $2 ~ /^[0-9]+$/ { s = $2 }
+                  END { print a, f, s }
+                ' "$cgDir/memory.stat" 2>/dev/null || echo "null null null"
+              )
+            fi
+
+            if [[ -r "$cgDir/memory.pressure" ]]; then
+              pressureJson=$(
+                awk '
+                  function parse_kv(arr, i, kv) {
+                    for (i = 2; i <= NF; i++) {
+                      split($i, kv, "=")
+                      arr[kv[1]] = kv[2]
+                    }
+                  }
+                  $1 == "some" { parse_kv(s); has_s = 1 }
+                  $1 == "full" { parse_kv(f); has_f = 1 }
+                  END {
+                    if (!has_s && !has_f) { print "null"; exit }
+                    printf "{"
+                    if (has_s) {
+                      printf "\"some\":{\"avg10\":%s,\"avg60\":%s,\"avg300\":%s,\"total\":%s}",
+                        (s["avg10"] != "" ? s["avg10"] : "null"),
+                        (s["avg60"] != "" ? s["avg60"] : "null"),
+                        (s["avg300"] != "" ? s["avg300"] : "null"),
+                        (s["total"] != "" ? s["total"] : "null")
+                    } else {
+                      printf "\"some\":null"
+                    }
+                    printf ","
+                    if (has_f) {
+                      printf "\"full\":{\"avg10\":%s,\"avg60\":%s,\"avg300\":%s,\"total\":%s}",
+                        (f["avg10"] != "" ? f["avg10"] : "null"),
+                        (f["avg60"] != "" ? f["avg60"] : "null"),
+                        (f["avg300"] != "" ? f["avg300"] : "null"),
+                        (f["total"] != "" ? f["total"] : "null")
+                    } else {
+                      printf "\"full\":null"
+                    }
+                    printf "}\n"
+                  }
+                ' "$cgDir/memory.pressure" 2>/dev/null || echo "null"
+              )
+            fi
+
+            if [[ -r "$cgDir/memory.events" ]]; then
+              eventsJson=$(
+                awk '
+                  BEGIN {
+                    e["low"] = "null"; e["high"] = "null"; e["max"] = "null";
+                    e["oom"] = "null"; e["oom_kill"] = "null"; e["oom_group_kill"] = "null";
+                  }
+                  $2 ~ /^[0-9]+$/ { e[$1] = $2; has = 1 }
+                  END {
+                    if (!has) { print "null"; exit }
+                    printf "{\"low\":%s,\"high\":%s,\"max\":%s,\"oom\":%s,\"oomKill\":%s,\"oomGroupKill\":%s}\n",
+                      e["low"], e["high"], e["max"], e["oom"], e["oom_kill"], e["oom_group_kill"]
+                  }
+                ' "$cgDir/memory.events" 2>/dev/null || echo "null"
+              )
+            fi
+
+            jq -nc \
+              --argjson currentBytes "$currentBytes" \
+              --argjson peakBytes "$peakBytes" \
+              --argjson swapCurrentBytes "$swapCurrentBytes" \
+              --argjson swapPeakBytes "$swapPeakBytes" \
+              --argjson anonBytes "$anonBytes" \
+              --argjson fileBytes "$fileBytes" \
+              --argjson shmemBytes "$shmemBytes" \
+              --argjson pressure "$pressureJson" \
+              --argjson events "$eventsJson" \
+              '{
+                currentBytes: $currentBytes,
+                peakBytes: $peakBytes,
+                swapCurrentBytes: $swapCurrentBytes,
+                swapPeakBytes: $swapPeakBytes,
+                stat: {
+                  anonBytes: $anonBytes,
+                  fileBytes: $fileBytes,
+                  shmemBytes: $shmemBytes
+                },
+                pressure: $pressure,
+                events: $events
+              }' 2>/dev/null || echo "null"
+          }
+
+          cgDir=$(resolve_cgroup_v2_dir || true)
+          samplesFile=$(mktemp)
+          monitorPid=""
+          cleanup() {
+            if [[ -n "$monitorPid" ]]; then
+              kill "$monitorPid" 2>/dev/null || true
+              wait "$monitorPid" 2>/dev/null || true
+            fi
+            rm -f "$samplesFile"
+          }
+          trap cleanup EXIT
+
+          startSnap=null
+          if [[ -n "$cgDir" ]]; then
+            echo "Cgroup v2 eval telemetry ($label) monitoring: $cgDir"
+            startSnap=$(read_cgroup_v2_snapshot "$cgDir" || echo "null")
+            (
+              while true; do
+                snap=$(read_cgroup_v2_snapshot "$cgDir" 2>/dev/null || true)
+                if [[ -n "$snap" && "$snap" != "null" ]]; then
+                  printf '%s\n' "$snap" >> "$samplesFile"
+                fi
+                sleep 4
+              done
+            ) &
+            monitorPid=$!
+          else
+            echo "Cgroup v2 eval telemetry ($label): unavailable; falling back to runner logs"
+          fi
+
+          set +e
+          "$@"
+          rc=$?
+          set -e
+
+          if [[ -n "$monitorPid" ]]; then
+            kill "$monitorPid" 2>/dev/null || true
+            wait "$monitorPid" 2>/dev/null || true
+            monitorPid=""
+          fi
+
+          (
+            if [[ -n "$cgDir" ]]; then
+              endSnap=$(read_cgroup_v2_snapshot "$cgDir" || echo "null")
+              samplesJson="[]"
+              if [[ -s "$samplesFile" ]]; then
+                samplesJson=$(jq -s '.' "$samplesFile" 2>/dev/null || echo "[]")
+              fi
+              summary=$(jq -nc \
+                --arg label "$label" \
+                --arg cgroupPath "$cgDir" \
+                --argjson start "$startSnap" \
+                --argjson end "$endSnap" \
+                --argjson samples "$samplesJson" \
+                '
+                  def max_or_null(arr): (arr | map(select(. != null))) as $v | if ($v | length) > 0 then ($v | max) else null end;
+                  def delta(a; b): if (a | type) == "number" and (b | type) == "number" then (b - a) else null end;
+                  ($samples + ([$start, $end] | map(select(. != null)))) as $all
+                  | {
+                      label: $label,
+                      available: true,
+                      cgroupPath: $cgroupPath,
+                      samplesCount: ($samples | length),
+                      observedPeaks: {
+                        currentBytes: max_or_null($all | map(.currentBytes)),
+                        peakBytes: max_or_null($all | map(.peakBytes)),
+                        swapCurrentBytes: max_or_null($all | map(.swapCurrentBytes)),
+                        swapPeakBytes: max_or_null($all | map(.swapPeakBytes)),
+                        anonBytes: max_or_null($all | map(.stat.anonBytes)),
+                        fileBytes: max_or_null($all | map(.stat.fileBytes)),
+                        shmemBytes: max_or_null($all | map(.stat.shmemBytes))
+                      },
+                      deltas: {
+                        swapObservedPeakMinusStartBytes: delta($start.swapCurrentBytes; max_or_null($all | map(.swapCurrentBytes))),
+                        pressureSomeTotalUs: delta($start.pressure.some.total; $end.pressure.some.total),
+                        pressureFullTotalUs: delta($start.pressure.full.total; $end.pressure.full.total),
+                        eventsHigh: delta($start.events.high; $end.events.high),
+                        eventsMax: delta($start.events.max; $end.events.max),
+                        eventsOom: delta($start.events.oom; $end.events.oom),
+                        eventsOomKill: delta($start.events.oomKill; $end.events.oomKill),
+                        eventsOomGroupKill: delta($start.events.oomGroupKill; $end.events.oomGroupKill)
+                      }
+                    }
+                ')
+              echo "Cgroup v2 eval telemetry ($label): $summary"
+            else
+              echo "Cgroup v2 eval telemetry ($label): {\"label\":\"$label\",\"available\":false}"
+            fi
+          ) || true
+
+          exit "$rc"
+          EOF
+          chmod +x "$RUNNER_TEMP/cgroup-v2-wrap.sh"
+
       - name: Evaluate the ${{ matrix.system }} output paths at the merge commit
         env:
           MATRIX_SYSTEM: ${{ matrix.system }}
           MATRIX_VERSION: ${{ matrix.version || 'nixVersions.latest' }}
         run: |
-          nix-build nixpkgs/untrusted/ci --arg nixpkgs ./nixpkgs/untrusted-pinned -A eval.singleSystem \
-            --argstr evalSystem "$MATRIX_SYSTEM" \
-            --arg chunkSize 8000 \
-            --argstr nixPath "$MATRIX_VERSION" \
-            --out-link merged
+          "$RUNNER_TEMP/cgroup-v2-wrap.sh" merge \
+            nix-build nixpkgs/untrusted/ci --arg nixpkgs ./nixpkgs/untrusted-pinned -A eval.singleSystem \
+              --argstr evalSystem "$MATRIX_SYSTEM" \
+              --arg chunkSize 8000 \
+              --argstr nixPath "$MATRIX_VERSION" \
+              --out-link merged
           # If it uses too much memory, slightly decrease chunkSize.
           # Note: Keep the same further down in sync!
 
@@ -231,7 +478,8 @@ jobs:
 
           # Either fetches from Cachix or runs Eval itself. The fallback is required
           # for pull requests into wip-branches without merge queue.
-          nix-build "$TARGET_DRV" --out-link target
+          "$RUNNER_TEMP/cgroup-v2-wrap.sh" target \
+            nix-build "$TARGET_DRV" --out-link target
 
       - name: Compare outpaths against the target branch
         env:
