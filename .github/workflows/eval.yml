@@ -223,7 +223,7 @@ jobs:
           # twice in the Merge Queue, when a later item finishes Eval at the merge commit earlier.
           for _i in {1..6}; do
             # Using --max-jobs 0 will cause nix-build to fail if this can't be substituted from cachix.
-            if nix-build "$TARGET_DRV" --max-jobs 0; then
+            if nix-build "$TARGET_DRV" --max-jobs 0 --option narinfo-cache-negative-ttl 0; then
               break
             fi
             sleep 5
@@ -231,7 +231,7 @@ jobs:
 
           # Either fetches from Cachix or runs Eval itself. The fallback is required
           # for pull requests into wip-branches without merge queue.
-          nix-build "$TARGET_DRV" --out-link target
+          nix-build "$TARGET_DRV" --option narinfo-cache-negative-ttl 0 --out-link target
 
       - name: Compare outpaths against the target branch
         env:
