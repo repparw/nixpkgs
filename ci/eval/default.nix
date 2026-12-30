@@ -346,10 +346,10 @@ let
             }' 2>/dev/null || echo "null"
         }
 
-        telemetryDir=$(mktemp -d)
+        telemetryDir=$(mktemp -d 2>/dev/null || true)
         cgroupV2Dir=$(resolve_cgroup_v2_dir || true)
         cgroupStartSnapshot=null
-        if [[ -n "$cgroupV2Dir" ]]; then
+        if [[ -n "$cgroupV2Dir" && -n "$telemetryDir" ]]; then
           echo "Cgroup v2 telemetry enabled: $cgroupV2Dir"
           cgroupStartSnapshot=$(read_cgroup_v2_snapshot "$cgroupV2Dir" || echo "null")
         else
@@ -370,13 +370,13 @@ let
               echo "$freeSwap" > $out/${evalSystem}/min-free-swap
             fi
 
-            if [[ -n "$cgroupV2Dir" ]]; then
+            if [[ -n "$cgroupV2Dir" && -n "$telemetryDir" ]]; then
               snap=$(read_cgroup_v2_snapshot "$cgroupV2Dir" 2>/dev/null || true)
               if [[ -n "$snap" && "$snap" != "null" ]]; then
                 printf '%s\n' "$snap" >> "$telemetryDir/cgroup-samples.jsonl"
                 jq -r '
                   def mib: if . == null then "n/a" else ((. / 1048576) | round | tostring) + " MiB" end;
-                  "Cgroup v2 memory: current=\(.currentBytes | mib), peak=\(.peakBytes | mib), anon=\(.stat.anonBytes | mib), file=\(.stat.fileBytes | mib), shmem=\(.stat.shmemBytes | mib), swap=\(.swapCurrentBytes | mib) (peak=\(.swapPeakBytes | mib)), high=\(.events.high // "n/a"), oom=\(.events.oom // "n/a")"
+                  "Cgroup v2 memory: current=\(.currentBytes | mib), lifetimePeak=\(.peakBytes | mib), anon=\(.stat.anonBytes | mib), file=\(.stat.fileBytes | mib), shmem=\(.stat.shmemBytes | mib), swap=\(.swapCurrentBytes | mib) (lifetimePeak=\(.swapPeakBytes | mib)), high=\(.events.high // "n/a"), oom=\(.events.oom // "n/a")"
                 ' <<< "$snap" 2>/dev/null || true
               fi
             fi
@@ -504,17 +504,15 @@ let
         ) || true
 
         (
-          if [[ -n "$cgroupV2Dir" ]]; then
+          if [[ -n "$cgroupV2Dir" && -n "$telemetryDir" ]]; then
             cgroupEndSnapshot=$(read_cgroup_v2_snapshot "$cgroupV2Dir" || echo "null")
-            samplesJson="[]"
-            if [[ -s "$telemetryDir/cgroup-samples.jsonl" ]]; then
-              samplesJson=$(jq -s '.' "$telemetryDir/cgroup-samples.jsonl" 2>/dev/null || echo "[]")
-            fi
+            samplesFile="$telemetryDir/cgroup-samples.jsonl"
+            : >> "$samplesFile"
             jq -n \
               --arg cgroupPath "$cgroupV2Dir" \
               --argjson start "$cgroupStartSnapshot" \
               --argjson end "$cgroupEndSnapshot" \
-              --argjson samples "$samplesJson" \
+              --slurpfile samples "$samplesFile" \
               '
                 def max_or_null(arr): (arr | map(select(. != null))) as $v | if ($v | length) > 0 then ($v | max) else null end;
                 def delta(a; b): if (a | type) == "number" and (b | type) == "number" then (b - a) else null end;
@@ -523,17 +521,23 @@ let
                     available: true,
                     cgroupPath: $cgroupPath,
                     samplesCount: ($samples | length),
-                    observedPeaks: {
+                    sampledPhaseMaxima: {
                       currentBytes: max_or_null($all | map(.currentBytes)),
-                      peakBytes: max_or_null($all | map(.peakBytes)),
                       swapCurrentBytes: max_or_null($all | map(.swapCurrentBytes)),
-                      swapPeakBytes: max_or_null($all | map(.swapPeakBytes)),
                       anonBytes: max_or_null($all | map(.stat.anonBytes)),
                       fileBytes: max_or_null($all | map(.stat.fileBytes)),
                       shmemBytes: max_or_null($all | map(.stat.shmemBytes))
                     },
+                    lifetimeCgroupCounters: {
+                      startPeakBytes: ($start.peakBytes // null),
+                      endPeakBytes: ($end.peakBytes // null),
+                      maxPeakBytes: max_or_null($all | map(.peakBytes)),
+                      startSwapPeakBytes: ($start.swapPeakBytes // null),
+                      endSwapPeakBytes: ($end.swapPeakBytes // null),
+                      maxSwapPeakBytes: max_or_null($all | map(.swapPeakBytes))
+                    },
                     deltas: {
-                      swapObservedPeakMinusStartBytes: delta($start.swapCurrentBytes; max_or_null($all | map(.swapCurrentBytes))),
+                      swapSampledMaxMinusStartBytes: delta($start.swapCurrentBytes; max_or_null($all | map(.swapCurrentBytes))),
                       pressureSomeTotalUs: delta($start.pressure.some.total; $end.pressure.some.total),
                       pressureFullTotalUs: delta($start.pressure.full.total; $end.pressure.full.total),
                       eventsHigh: delta($start.events.high; $end.events.high),
@@ -547,10 +551,10 @@ let
                   }
               ' > "$out/${evalSystem}/cgroup-telemetry.json"
           else
-            jq -n '{ available: false, cgroupPath: null, samplesCount: 0, observedPeaks: null, deltas: null, start: null, end: null }' \
+            jq -n '{ available: false, cgroupPath: null, samplesCount: 0, sampledPhaseMaxima: null, lifetimeCgroupCounters: null, deltas: null, start: null, end: null }' \
               > "$out/${evalSystem}/cgroup-telemetry.json"
           fi
-          echo "Cgroup v2 telemetry summary: $(jq -c '{available, cgroupPath, samplesCount, observedPeaks, deltas}' "$out/${evalSystem}/cgroup-telemetry.json")"
+          echo "Cgroup v2 telemetry summary: $(jq -c '{available, cgroupPath, samplesCount, sampledPhaseMaxima, lifetimeCgroupCounters, deltas}' "$out/${evalSystem}/cgroup-telemetry.json")"
         ) || true
       '';
 

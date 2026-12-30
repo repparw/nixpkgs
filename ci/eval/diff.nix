@@ -103,9 +103,13 @@ runCommand "diff" { } ''
 
   cp -r --no-preserve=mode ${before} $out/before
   cp -r --no-preserve=mode ${after} $out/after
-  # JSON files will be processed above explicitly, so avoid copying over
-  # the source files to keep the artifacts smaller.
-  find $out/before $out/after -iname '*.json' -delete
+  # Large JSON files (paths.json, meta.json) are processed above explicitly, so
+  # avoid copying them over to keep the artifacts smaller, while preserving
+  # compact evaluation telemetry files.
+  find $out/before $out/after -iname '*.json' \
+    ! -name 'chunk-timings.json' \
+    ! -name 'cgroup-telemetry.json' \
+    -delete
   cp ${diffJson} $out/${evalSystem}/diff.json
   cp ${maintainersJson} $out/${evalSystem}/maintainers.json
 ''
