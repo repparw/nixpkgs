@@ -53,34 +53,10 @@ jobs:
             exit 1
           fi
 
-  parse:
+  nix-checks:
+    permissions: {}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
-    steps:
-      - name: Checkout the merge commit
-        uses: $/.github/actions/checkout
-        with:
-          merged-as-untrusted-at: ${{ inputs.mergedSha }}
-
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
-
-      - uses: cachix/cachix-action@ae1cbf444b9889291590b7d87f4b676406df16aa # v17
-        continue-on-error: true
-        with:
-          # The nixpkgs-gha cache should not be trusted or used outside of Nixpkgs and its forks' CI.
-          name: ${{ vars.CACHIX_NAME || 'nixpkgs-gha' }}
-          extraPullNames: nixpkgs-gha
-          authToken: ${{ secrets.CACHIX_AUTH_TOKEN_GHA }}
-          pushFilter: -source$
-
-      - name: Parse all nix files
-        run: |
-          # Tests multiple versions at once, let's make sure all of them run, so keep-going.
-          nix-build nixpkgs/untrusted/ci --arg nixpkgs ./nixpkgs/untrusted-pinned -A parse --keep-going
-
-  redirects:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Checkout merge and target commits
         uses: $/.github/actions/checkout
@@ -99,7 +75,28 @@ jobs:
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN_GHA }}
           pushFilter: -source$
 
+      - name: Build codeowners validator
+        id: build-codeowners
+        continue-on-error: true
+        run: nix-build nixpkgs/trusted/ci --arg nixpkgs ./nixpkgs/trusted-pinned -A codeownersValidator -o result-codeowners-validator
+
+      - name: Validate codeowners
+        id: owners
+        if: steps.build-codeowners.outcome == 'success'
+        continue-on-error: true
+        env:
+          OWNERS_FILE: nixpkgs/untrusted/ci/OWNERS
+          REPOSITORY_PATH: nixpkgs/untrusted
+          # Omits "owners", which checks whether GitHub handles exist, but fails with nested team
+          # structures.
+          CHECKS: "duppatterns,files,syntax"
+          # Set this to "notowned,avoid-shadowing" to check that all files are owned by somebody
+          EXPERIMENTAL_CHECKS: "avoid-shadowing"
+        run: result-codeowners-validator/bin/codeowners-validator
+
       - name: Check manual redirect URLs are preserved
+        id: redirects
+        continue-on-error: true
         run: |
           nix-build nixpkgs/untrusted/ci --arg nixpkgs ./nixpkgs/untrusted-pinned \
             -A redirects-nixpkgs \
@@ -108,28 +105,16 @@ jobs:
             --arg head ./nixpkgs/untrusted \
             --keep-going
 
-  nixpkgs-vet:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
-    steps:
-      - name: Checkout merge and target commits
-        uses: $/.github/actions/checkout
-        with:
-          merged-as-untrusted-at: ${{ inputs.mergedSha }}
-          target-as-trusted-at: ${{ inputs.targetSha }}
-
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
-
-      - uses: cachix/cachix-action@ae1cbf444b9889291590b7d87f4b676406df16aa # v17
+      - name: Parse all nix files
+        id: parse
         continue-on-error: true
-        with:
-          # The nixpkgs-gha cache should not be trusted or used outside of Nixpkgs and its forks' CI.
-          name: ${{ vars.CACHIX_NAME || 'nixpkgs-gha' }}
-          extraPullNames: nixpkgs-gha
-          authToken: ${{ secrets.CACHIX_AUTH_TOKEN_GHA }}
-          pushFilter: -source$
+        run: |
+          # Tests multiple versions at once, let's make sure all of them run, so keep-going.
+          nix-build nixpkgs/untrusted/ci --arg nixpkgs ./nixpkgs/untrusted-pinned -A parse --keep-going
 
       - name: Running nixpkgs-vet
+        id: nixpkgs-vet
+        continue-on-error: true
         env:
           # Force terminal colors to be enabled. The library that `nixpkgs-vet` uses respects https://bixense.com/clicolors/
           CLICOLOR_FORCE: 1
@@ -142,6 +127,36 @@ jobs:
             echo "If you're having trouble, ping @NixOS/nixpkgs-vet"
             exit "$exitCode"
           fi
+
+      - name: Check results
+        env:
+          OWNERS_BUILD_OUTCOME: ${{ steps.build-codeowners.outcome }}
+          OWNERS_OUTCOME: ${{ steps.owners.outcome }}
+          REDIRECTS_OUTCOME: ${{ steps.redirects.outcome }}
+          PARSE_OUTCOME: ${{ steps.parse.outcome }}
+          NIXPKGS_VET_OUTCOME: ${{ steps.nixpkgs-vet.outcome }}
+        run: |
+          failed=0
+          if [[ "$OWNERS_BUILD_OUTCOME" != "success" ]]; then
+            echo "::error::Build codeowners validator failed (outcome: $OWNERS_BUILD_OUTCOME)"
+            failed=1
+          elif [[ "$OWNERS_OUTCOME" != "success" ]]; then
+            echo "::error::Validate codeowners failed (outcome: $OWNERS_OUTCOME)"
+            failed=1
+          fi
+          if [[ "$REDIRECTS_OUTCOME" != "success" ]]; then
+            echo "::error::Check manual redirect URLs are preserved failed (outcome: $REDIRECTS_OUTCOME)"
+            failed=1
+          fi
+          if [[ "$PARSE_OUTCOME" != "success" ]]; then
+            echo "::error::Parse all nix files failed (outcome: $PARSE_OUTCOME)"
+            failed=1
+          fi
+          if [[ "$NIXPKGS_VET_OUTCOME" != "success" ]]; then
+            echo "::error::Running nixpkgs-vet failed (outcome: $NIXPKGS_VET_OUTCOME)"
+            failed=1
+          fi
+          exit "$failed"
 
   commits:
     # Only check commits if we have access to the pull_request context.
