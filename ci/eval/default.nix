@@ -384,7 +384,15 @@ let
           done
         ) &
         monitorPid=$!
-        trap 'kill "$monitorPid" 2>/dev/null || true' EXIT
+        stop_monitor() {
+          if [[ -n "''${monitorPid:-}" ]]; then
+            kill "$monitorPid" 2>/dev/null || true
+            wait "$monitorPid" 2>/dev/null || true
+            monitorPid=""
+          fi
+        }
+        exitHooks+=(stop_monitor)
+        failureHooks+=(stop_monitor)
 
         chunkedEval() {
           local chunkOutputDir=$1
@@ -429,14 +437,19 @@ let
           passFinishSec=$(read_monotonic_sec)
 
           (
-            cat "$chunkOutputDir"/chunk-timings/* 2>/dev/null |
+            tmpSummary="$chunkOutputDir/timing-summary.json.tmp"
+            if cat "$chunkOutputDir"/chunk-timings/* 2>/dev/null |
               jq -R -s -f ${./summarize-timings.jq} \
                 --argjson passStart "$passStartSec" \
                 --argjson passFinish "$passFinishSec" \
                 --argjson cores "$cores" \
-                > "$chunkOutputDir/timing-summary.json"
-            jq -r '"Chunk timing summary: wall=\(.passWallSeconds)s, maxWait=\(.maxWaitSeconds // "n/a")s, p95Wait=\(.p95WaitSeconds // "n/a")s, idleCapacity=\((.idleCapacityFraction * 1000 | round) / 10)%, perProcessPeakRssKb(min/med/max)=\(.perProcessPeakRssKb.min // "n/a")/\(.perProcessPeakRssKb.median // "n/a")/\(.perProcessPeakRssKb.max // "n/a")"' \
-              "$chunkOutputDir/timing-summary.json"
+                > "$tmpSummary" && [[ -s "$tmpSummary" ]] && jq -e . "$tmpSummary" >/dev/null 2>&1; then
+              mv "$tmpSummary" "$chunkOutputDir/timing-summary.json"
+              jq -r '"Chunk timing summary: wall=\(.passWallSeconds)s, maxWait=\(.maxWaitSeconds // "n/a")s, p95Wait=\(.p95WaitSeconds // "n/a")s, idleCapacity=\((.idleCapacityFraction * 1000 | round) / 10)%, perProcessPeakRssKb(min/med/max)=\(.perProcessPeakRssKb.min // "n/a")/\(.perProcessPeakRssKb.median // "n/a")/\(.perProcessPeakRssKb.max // "n/a")"' \
+                "$chunkOutputDir/timing-summary.json"
+            else
+              rm -f "$tmpSummary"
+            fi
           ) || true
 
           if (( chunkSize * chunkCount != attrCount )); then
@@ -476,34 +489,39 @@ let
         cat "$chunkOutputDirs"/*/result/* | jq -s 'add | map_values(.outputs)' > $out/${evalSystem}/paths.json
         cat "$chunkOutputDirs"/*/result/* | jq -s 'add | map_values(.meta)' > $out/${evalSystem}/meta.json
 
-        kill "$monitorPid" 2>/dev/null || true
-        wait "$monitorPid" 2>/dev/null || true
+        stop_monitor
 
         (
-          allowedSummary=null
-          disallowedSummary=null
-          if [[ -r "$chunkOutputDirs/allowed/timing-summary.json" ]]; then
-            allowedSummary=$(cat "$chunkOutputDirs/allowed/timing-summary.json")
+          allowedFile=/dev/null
+          disallowedFile=/dev/null
+          if [[ -r "$chunkOutputDirs/allowed/timing-summary.json" ]] && [[ -s "$chunkOutputDirs/allowed/timing-summary.json" ]] && jq -e . "$chunkOutputDirs/allowed/timing-summary.json" >/dev/null 2>&1; then
+            allowedFile="$chunkOutputDirs/allowed/timing-summary.json"
           fi
-          if [[ -r "$chunkOutputDirs/disallowed/timing-summary.json" ]]; then
-            disallowedSummary=$(cat "$chunkOutputDirs/disallowed/timing-summary.json")
+          if [[ -r "$chunkOutputDirs/disallowed/timing-summary.json" ]] && [[ -s "$chunkOutputDirs/disallowed/timing-summary.json" ]] && jq -e . "$chunkOutputDirs/disallowed/timing-summary.json" >/dev/null 2>&1; then
+            disallowedFile="$chunkOutputDirs/disallowed/timing-summary.json"
           fi
-          jq -n \
+          tmpChunkTimings="$chunkOutputDirs/chunk-timings.json.tmp"
+          if jq -n \
             --arg system "$evalSystem" \
             --argjson cores "$cores" \
             --argjson chunkSize "$chunkSize" \
-            --argjson allowed "$allowedSummary" \
-            --argjson disallowed "$disallowedSummary" \
+            --slurpfile allowed "$allowedFile" \
+            --slurpfile disallowed "$disallowedFile" \
             '{
               system: $system,
               cores: $cores,
               chunkSize: $chunkSize,
-              allowed: $allowed,
-              disallowed: $disallowed
-            }' > "$out/${evalSystem}/chunk-timings.json"
+              allowed: ($allowed[0] // null),
+              disallowed: ($disallowed[0] // null)
+            }' > "$tmpChunkTimings" && [[ -s "$tmpChunkTimings" ]] && jq -e . "$tmpChunkTimings" >/dev/null 2>&1; then
+            mv "$tmpChunkTimings" "$out/${evalSystem}/chunk-timings.json"
+          else
+            rm -f "$tmpChunkTimings"
+          fi
         ) || true
 
         (
+          tmpCgroupTelemetry="$chunkOutputDirs/cgroup-telemetry.json.tmp"
           if [[ -n "$cgroupV2Dir" && -n "$telemetryDir" ]]; then
             cgroupEndSnapshot=$(read_cgroup_v2_snapshot "$cgroupV2Dir" || echo "null")
             samplesFile="$telemetryDir/cgroup-samples.jsonl"
@@ -549,12 +567,17 @@ let
                     start: $start,
                     end: $end
                   }
-              ' > "$out/${evalSystem}/cgroup-telemetry.json"
+              ' > "$tmpCgroupTelemetry"
           else
             jq -n '{ available: false, cgroupPath: null, samplesCount: 0, sampledPhaseMaxima: null, lifetimeCgroupCounters: null, deltas: null, start: null, end: null }' \
-              > "$out/${evalSystem}/cgroup-telemetry.json"
+              > "$tmpCgroupTelemetry"
           fi
-          echo "Cgroup v2 telemetry summary: $(jq -c '{available, cgroupPath, samplesCount, sampledPhaseMaxima, lifetimeCgroupCounters, deltas}' "$out/${evalSystem}/cgroup-telemetry.json")"
+          if [[ -s "$tmpCgroupTelemetry" ]] && jq -e . "$tmpCgroupTelemetry" >/dev/null 2>&1; then
+            mv "$tmpCgroupTelemetry" "$out/${evalSystem}/cgroup-telemetry.json"
+            echo "Cgroup v2 telemetry summary: $(jq -c '{available, cgroupPath, samplesCount, sampledPhaseMaxima, lifetimeCgroupCounters, deltas}' "$out/${evalSystem}/cgroup-telemetry.json")"
+          else
+            rm -f "$tmpCgroupTelemetry"
+          fi
         ) || true
       '';
 
