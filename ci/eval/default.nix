@@ -112,6 +112,12 @@ let
         export NIX_SHOW_STATS=1
         export NIX_SHOW_STATS_PATH="$outputDir/stats/$myChunk"
         echo "Chunk $myChunk on $system start"
+        startSec=""
+        if [[ -r /proc/uptime ]] && read -r startSec _ < /proc/uptime; then
+          :
+        else
+          startSec=$(date +%s)
+        fi
         set +e
         command time -o "$outputDir/timestats/$myChunk" \
           -f "Chunk $myChunk on $system done [%MKB max resident, %Es elapsed] %C" \
@@ -135,8 +141,26 @@ let
           2> "$outputDir/stderr/$myChunk"
         exitCode=$?
         set -e
+        finishSec=""
+        if [[ -r /proc/uptime ]] && read -r finishSec _ < /proc/uptime; then
+          :
+        else
+          finishSec=$(date +%s)
+        fi
         cat "$outputDir/stderr/$myChunk"
         cat "$outputDir/timestats/$myChunk"
+        (
+          maxRssKb=""
+          if [[ -r "$outputDir/timestats/$myChunk" ]]; then
+            timestatLine=$(cat "$outputDir/timestats/$myChunk" 2>/dev/null || true)
+            if [[ "$timestatLine" =~ \[([0-9]+)KB\ max\ resident ]]; then
+              maxRssKb="''${BASH_REMATCH[1]}"
+            fi
+          fi
+          mkdir -p "$outputDir/chunk-timings"
+          printf '%s\t%s\t%s\t%s\t%s\n' "$myChunk" "$startSec" "$finishSec" "$maxRssKb" "$exitCode" \
+            > "$outputDir/chunk-timings/$myChunk"
+        ) || true
         if (( exitCode != 0 )); then
           echo "Evaluation failed with exit code $exitCode"
           # This immediately halts all xargs processes
@@ -174,7 +198,165 @@ let
 
         mkdir -p $out/${evalSystem}
 
-        # Record and print stats on free memory and swap in the background
+        read_monotonic_sec() {
+          local uptimeSec=""
+          if [[ -r /proc/uptime ]] && read -r uptimeSec _ < /proc/uptime; then
+            printf '%s\n' "$uptimeSec"
+          else
+            date +%s
+          fi
+        }
+
+        resolve_cgroup_v2_dir() {
+          if [[ -n "''${CGROUP_V2_DIR:-}" ]]; then
+            if [[ -d "$CGROUP_V2_DIR" ]] && { [[ -r "$CGROUP_V2_DIR/memory.current" ]] || [[ -r "$CGROUP_V2_DIR/memory.stat" ]]; }; then
+              printf '%s\n' "$CGROUP_V2_DIR"
+            fi
+            return 0
+          fi
+          if [[ ! -d /sys/fs/cgroup ]]; then
+            return 0
+          fi
+          local rel=""
+          if [[ -r /proc/self/cgroup ]]; then
+            rel=$(awk -F: '$1 == "0" && $2 == "" { print $3; exit }' /proc/self/cgroup 2>/dev/null || true)
+          fi
+          local candidate="/sys/fs/cgroup"
+          if [[ -n "$rel" && "$rel" != "/" ]]; then
+            candidate="/sys/fs/cgroup''${rel}"
+          fi
+          if [[ -d "$candidate" ]] && { [[ -r "$candidate/memory.current" ]] || [[ -r "$candidate/memory.stat" ]]; }; then
+            printf '%s\n' "$candidate"
+          elif [[ -r /sys/fs/cgroup/memory.current ]] || [[ -r /sys/fs/cgroup/memory.stat ]]; then
+            printf '%s\n' "/sys/fs/cgroup"
+          fi
+        }
+
+        read_cgroup_uint() {
+          local path=$1
+          local val=""
+          if [[ -r "$path" ]] && read -r val < "$path" && [[ "$val" =~ ^[0-9]+$ ]]; then
+            printf '%s' "$val"
+          else
+            printf 'null'
+          fi
+        }
+
+        read_cgroup_v2_snapshot() {
+          local cgDir=$1
+          local currentBytes peakBytes swapCurrentBytes swapPeakBytes
+          local anonBytes=null fileBytes=null shmemBytes=null
+          local pressureJson=null eventsJson=null
+
+          currentBytes=$(read_cgroup_uint "$cgDir/memory.current")
+          peakBytes=$(read_cgroup_uint "$cgDir/memory.peak")
+          swapCurrentBytes=$(read_cgroup_uint "$cgDir/memory.swap.current")
+          swapPeakBytes=$(read_cgroup_uint "$cgDir/memory.swap.peak")
+
+          if [[ -r "$cgDir/memory.stat" ]]; then
+            read -r anonBytes fileBytes shmemBytes < <(
+              awk '
+                BEGIN { a = "null"; f = "null"; s = "null" }
+                $1 == "anon" && $2 ~ /^[0-9]+$/ { a = $2 }
+                $1 == "file" && $2 ~ /^[0-9]+$/ { f = $2 }
+                $1 == "shmem" && $2 ~ /^[0-9]+$/ { s = $2 }
+                END { print a, f, s }
+              ' "$cgDir/memory.stat" 2>/dev/null || echo "null null null"
+            )
+          fi
+
+          if [[ -r "$cgDir/memory.pressure" ]]; then
+            pressureJson=$(
+              awk '
+                function parse_kv(arr, i, kv) {
+                  for (i = 2; i <= NF; i++) {
+                    split($i, kv, "=")
+                    arr[kv[1]] = kv[2]
+                  }
+                }
+                $1 == "some" { parse_kv(s); has_s = 1 }
+                $1 == "full" { parse_kv(f); has_f = 1 }
+                END {
+                  if (!has_s && !has_f) { print "null"; exit }
+                  printf "{"
+                  if (has_s) {
+                    printf "\"some\":{\"avg10\":%s,\"avg60\":%s,\"avg300\":%s,\"total\":%s}",
+                      (s["avg10"] != "" ? s["avg10"] : "null"),
+                      (s["avg60"] != "" ? s["avg60"] : "null"),
+                      (s["avg300"] != "" ? s["avg300"] : "null"),
+                      (s["total"] != "" ? s["total"] : "null")
+                  } else {
+                    printf "\"some\":null"
+                  }
+                  printf ","
+                  if (has_f) {
+                    printf "\"full\":{\"avg10\":%s,\"avg60\":%s,\"avg300\":%s,\"total\":%s}",
+                      (f["avg10"] != "" ? f["avg10"] : "null"),
+                      (f["avg60"] != "" ? f["avg60"] : "null"),
+                      (f["avg300"] != "" ? f["avg300"] : "null"),
+                      (f["total"] != "" ? f["total"] : "null")
+                  } else {
+                    printf "\"full\":null"
+                  }
+                  printf "}\n"
+                }
+              ' "$cgDir/memory.pressure" 2>/dev/null || echo "null"
+            )
+          fi
+
+          if [[ -r "$cgDir/memory.events" ]]; then
+            eventsJson=$(
+              awk '
+                BEGIN {
+                  e["low"] = "null"; e["high"] = "null"; e["max"] = "null";
+                  e["oom"] = "null"; e["oom_kill"] = "null"; e["oom_group_kill"] = "null";
+                }
+                $2 ~ /^[0-9]+$/ { e[$1] = $2; has = 1 }
+                END {
+                  if (!has) { print "null"; exit }
+                  printf "{\"low\":%s,\"high\":%s,\"max\":%s,\"oom\":%s,\"oomKill\":%s,\"oomGroupKill\":%s}\n",
+                    e["low"], e["high"], e["max"], e["oom"], e["oom_kill"], e["oom_group_kill"]
+                }
+              ' "$cgDir/memory.events" 2>/dev/null || echo "null"
+            )
+          fi
+
+          jq -nc \
+            --argjson currentBytes "$currentBytes" \
+            --argjson peakBytes "$peakBytes" \
+            --argjson swapCurrentBytes "$swapCurrentBytes" \
+            --argjson swapPeakBytes "$swapPeakBytes" \
+            --argjson anonBytes "$anonBytes" \
+            --argjson fileBytes "$fileBytes" \
+            --argjson shmemBytes "$shmemBytes" \
+            --argjson pressure "$pressureJson" \
+            --argjson events "$eventsJson" \
+            '{
+              currentBytes: $currentBytes,
+              peakBytes: $peakBytes,
+              swapCurrentBytes: $swapCurrentBytes,
+              swapPeakBytes: $swapPeakBytes,
+              stat: {
+                anonBytes: $anonBytes,
+                fileBytes: $fileBytes,
+                shmemBytes: $shmemBytes
+              },
+              pressure: $pressure,
+              events: $events
+            }' 2>/dev/null || echo "null"
+        }
+
+        telemetryDir=$(mktemp -d 2>/dev/null || true)
+        cgroupV2Dir=$(resolve_cgroup_v2_dir || true)
+        cgroupStartSnapshot=null
+        if [[ -n "$cgroupV2Dir" && -n "$telemetryDir" ]]; then
+          echo "Cgroup v2 telemetry enabled: $cgroupV2Dir"
+          cgroupStartSnapshot=$(read_cgroup_v2_snapshot "$cgroupV2Dir" || echo "null")
+        else
+          echo "Cgroup v2 telemetry unavailable in this environment; using free -m fallback"
+        fi
+
+        # Record and print stats on free memory, swap, and cgroup v2 telemetry in the background
         (
           while true; do
             availMemory=$(free -m | grep Mem | awk '{print $7}')
@@ -187,9 +369,30 @@ let
             if [[ ! -f $out/${evalSystem}/min-free-swap ]] || (( freeSwap < $(<$out/${evalSystem}/min-free-swap) )); then
               echo "$freeSwap" > $out/${evalSystem}/min-free-swap
             fi
+
+            if [[ -n "$cgroupV2Dir" && -n "$telemetryDir" ]]; then
+              snap=$(read_cgroup_v2_snapshot "$cgroupV2Dir" 2>/dev/null || true)
+              if [[ -n "$snap" && "$snap" != "null" ]]; then
+                printf '%s\n' "$snap" >> "$telemetryDir/cgroup-samples.jsonl"
+                jq -r '
+                  def mib: if . == null then "n/a" else ((. / 1048576) | round | tostring) + " MiB" end;
+                  "Cgroup v2 memory: current=\(.currentBytes | mib), lifetimePeak=\(.peakBytes | mib), anon=\(.stat.anonBytes | mib), file=\(.stat.fileBytes | mib), shmem=\(.stat.shmemBytes | mib), swap=\(.swapCurrentBytes | mib) (lifetimePeak=\(.swapPeakBytes | mib)), high=\(.events.high // "n/a"), oom=\(.events.oom // "n/a")"
+                ' <<< "$snap" 2>/dev/null || true
+              fi
+            fi
             sleep 4
           done
         ) &
+        monitorPid=$!
+        stop_monitor() {
+          if [[ -n "''${monitorPid:-}" ]]; then
+            kill "$monitorPid" 2>/dev/null || true
+            wait "$monitorPid" 2>/dev/null || true
+            monitorPid=""
+          fi
+        }
+        exitHooks+=(stop_monitor)
+        failureHooks+=(stop_monitor)
 
         chunkedEval() {
           local chunkOutputDir=$1
@@ -207,13 +410,16 @@ let
             seq_end=0
           ''}
 
-          mkdir -p "$chunkOutputDir"/{result,stats,timestats,stderr}
+          mkdir -p "$chunkOutputDir"/{result,stats,timestats,stderr,chunk-timings}
 
           runAllChunks() {
             seq -w 0 "$seq_end" |
               xargs -I{} -P"$cores" \
               ${singleChunk} "$chunkSize" {} "$evalSystem" "$chunkOutputDir" "$preEvalFile"
           }
+
+          local passStartSec
+          passStartSec=$(read_monotonic_sec)
 
           if [[ -n "$countInstructions" ]]; then
             export seq_end cores chunkSize evalSystem chunkOutputDir preEvalFile
@@ -226,6 +432,25 @@ let
           else
             runAllChunks
           fi
+
+          local passFinishSec
+          passFinishSec=$(read_monotonic_sec)
+
+          (
+            tmpSummary="$chunkOutputDir/timing-summary.json.tmp"
+            if cat "$chunkOutputDir"/chunk-timings/* 2>/dev/null |
+              jq -R -s -f ${./summarize-timings.jq} \
+                --argjson passStart "$passStartSec" \
+                --argjson passFinish "$passFinishSec" \
+                --argjson cores "$cores" \
+                > "$tmpSummary" && [[ -s "$tmpSummary" ]] && jq -e . "$tmpSummary" >/dev/null 2>&1; then
+              mv "$tmpSummary" "$chunkOutputDir/timing-summary.json"
+              jq -r '"Chunk timing summary: wall=\(.passWallSeconds)s, maxWait=\(.maxWaitSeconds // "n/a")s, p95Wait=\(.p95WaitSeconds // "n/a")s, idleCapacity=\((.idleCapacityFraction * 1000 | round) / 10)%, perProcessPeakRssKb(min/med/max)=\(.perProcessPeakRssKb.min // "n/a")/\(.perProcessPeakRssKb.median // "n/a")/\(.perProcessPeakRssKb.max // "n/a")"' \
+                "$chunkOutputDir/timing-summary.json"
+            else
+              rm -f "$tmpSummary"
+            fi
+          ) || true
 
           if (( chunkSize * chunkCount != attrCount )); then
             # A final incomplete chunk would mess up the stats, don't include it
@@ -263,6 +488,97 @@ let
 
         cat "$chunkOutputDirs"/*/result/* | jq -s 'add | map_values(.outputs)' > $out/${evalSystem}/paths.json
         cat "$chunkOutputDirs"/*/result/* | jq -s 'add | map_values(.meta)' > $out/${evalSystem}/meta.json
+
+        stop_monitor
+
+        (
+          allowedFile=/dev/null
+          disallowedFile=/dev/null
+          if [[ -r "$chunkOutputDirs/allowed/timing-summary.json" ]] && [[ -s "$chunkOutputDirs/allowed/timing-summary.json" ]] && jq -e . "$chunkOutputDirs/allowed/timing-summary.json" >/dev/null 2>&1; then
+            allowedFile="$chunkOutputDirs/allowed/timing-summary.json"
+          fi
+          if [[ -r "$chunkOutputDirs/disallowed/timing-summary.json" ]] && [[ -s "$chunkOutputDirs/disallowed/timing-summary.json" ]] && jq -e . "$chunkOutputDirs/disallowed/timing-summary.json" >/dev/null 2>&1; then
+            disallowedFile="$chunkOutputDirs/disallowed/timing-summary.json"
+          fi
+          tmpChunkTimings="$chunkOutputDirs/chunk-timings.json.tmp"
+          if jq -n \
+            --arg system "$evalSystem" \
+            --argjson cores "$cores" \
+            --argjson chunkSize "$chunkSize" \
+            --slurpfile allowed "$allowedFile" \
+            --slurpfile disallowed "$disallowedFile" \
+            '{
+              system: $system,
+              cores: $cores,
+              chunkSize: $chunkSize,
+              allowed: ($allowed[0] // null),
+              disallowed: ($disallowed[0] // null)
+            }' > "$tmpChunkTimings" && [[ -s "$tmpChunkTimings" ]] && jq -e . "$tmpChunkTimings" >/dev/null 2>&1; then
+            mv "$tmpChunkTimings" "$out/${evalSystem}/chunk-timings.json"
+          else
+            rm -f "$tmpChunkTimings"
+          fi
+        ) || true
+
+        (
+          tmpCgroupTelemetry="$chunkOutputDirs/cgroup-telemetry.json.tmp"
+          if [[ -n "$cgroupV2Dir" && -n "$telemetryDir" ]]; then
+            cgroupEndSnapshot=$(read_cgroup_v2_snapshot "$cgroupV2Dir" || echo "null")
+            samplesFile="$telemetryDir/cgroup-samples.jsonl"
+            : >> "$samplesFile"
+            jq -n \
+              --arg cgroupPath "$cgroupV2Dir" \
+              --argjson start "$cgroupStartSnapshot" \
+              --argjson end "$cgroupEndSnapshot" \
+              --slurpfile samples "$samplesFile" \
+              '
+                def max_or_null(arr): (arr | map(select(. != null))) as $v | if ($v | length) > 0 then ($v | max) else null end;
+                def delta(a; b): if (a | type) == "number" and (b | type) == "number" then (b - a) else null end;
+                ($samples + ([$start, $end] | map(select(. != null)))) as $all
+                | {
+                    available: true,
+                    cgroupPath: $cgroupPath,
+                    samplesCount: ($samples | length),
+                    sampledPhaseMaxima: {
+                      currentBytes: max_or_null($all | map(.currentBytes)),
+                      swapCurrentBytes: max_or_null($all | map(.swapCurrentBytes)),
+                      anonBytes: max_or_null($all | map(.stat.anonBytes)),
+                      fileBytes: max_or_null($all | map(.stat.fileBytes)),
+                      shmemBytes: max_or_null($all | map(.stat.shmemBytes))
+                    },
+                    lifetimeCgroupCounters: {
+                      startPeakBytes: ($start.peakBytes // null),
+                      endPeakBytes: ($end.peakBytes // null),
+                      maxPeakBytes: max_or_null($all | map(.peakBytes)),
+                      startSwapPeakBytes: ($start.swapPeakBytes // null),
+                      endSwapPeakBytes: ($end.swapPeakBytes // null),
+                      maxSwapPeakBytes: max_or_null($all | map(.swapPeakBytes))
+                    },
+                    deltas: {
+                      swapSampledMaxMinusStartBytes: delta($start.swapCurrentBytes; max_or_null($all | map(.swapCurrentBytes))),
+                      pressureSomeTotalUs: delta($start.pressure.some.total; $end.pressure.some.total),
+                      pressureFullTotalUs: delta($start.pressure.full.total; $end.pressure.full.total),
+                      eventsHigh: delta($start.events.high; $end.events.high),
+                      eventsMax: delta($start.events.max; $end.events.max),
+                      eventsOom: delta($start.events.oom; $end.events.oom),
+                      eventsOomKill: delta($start.events.oomKill; $end.events.oomKill),
+                      eventsOomGroupKill: delta($start.events.oomGroupKill; $end.events.oomGroupKill)
+                    },
+                    start: $start,
+                    end: $end
+                  }
+              ' > "$tmpCgroupTelemetry"
+          else
+            jq -n '{ available: false, cgroupPath: null, samplesCount: 0, sampledPhaseMaxima: null, lifetimeCgroupCounters: null, deltas: null, start: null, end: null }' \
+              > "$tmpCgroupTelemetry"
+          fi
+          if [[ -s "$tmpCgroupTelemetry" ]] && jq -e . "$tmpCgroupTelemetry" >/dev/null 2>&1; then
+            mv "$tmpCgroupTelemetry" "$out/${evalSystem}/cgroup-telemetry.json"
+            echo "Cgroup v2 telemetry summary: $(jq -c '{available, cgroupPath, samplesCount, sampledPhaseMaxima, lifetimeCgroupCounters, deltas}' "$out/${evalSystem}/cgroup-telemetry.json")"
+          else
+            rm -f "$tmpCgroupTelemetry"
+          fi
+        ) || true
       '';
 
   diff = callPackage ./diff.nix { };
