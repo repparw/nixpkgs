@@ -28,10 +28,6 @@ on:
       # not evaluate untrusted code.
       NIXPKGS_CI_APP_PRIVATE_KEY:
         required: false
-      # Should only be provided in the merge queue, not in pull requests,
-      # where we're evaluating untrusted code.
-      CACHIX_AUTH_TOKEN_GHA:
-        required: false
 
 permissions: {}
 
@@ -213,38 +209,3 @@ jobs:
       - name: Check ci/github-script
         run: npm test
         working-directory: nixpkgs/untrusted/ci/github-script
-
-  owners:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 5
-    steps:
-      - name: Checkout merge and target commits
-        uses: $/.github/actions/checkout
-        with:
-          merged-as-untrusted-at: ${{ inputs.mergedSha }}
-          target-as-trusted-at: ${{ inputs.targetSha }}
-
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
-
-      - uses: cachix/cachix-action@ae1cbf444b9889291590b7d87f4b676406df16aa # v17
-        continue-on-error: true
-        with:
-          # The nixpkgs-gha cache should not be trusted or used outside of Nixpkgs and its forks' CI.
-          name: ${{ vars.CACHIX_NAME || 'nixpkgs-gha' }}
-          extraPullNames: nixpkgs-gha
-          authToken: ${{ secrets.CACHIX_AUTH_TOKEN_GHA }}
-          pushFilter: -source$
-
-      - name: Build codeowners validator
-        run: nix-build nixpkgs/trusted/ci --arg nixpkgs ./nixpkgs/trusted-pinned -A codeownersValidator
-
-      - name: Validate codeowners
-        env:
-          OWNERS_FILE: nixpkgs/untrusted/ci/OWNERS
-          REPOSITORY_PATH: nixpkgs/untrusted
-          # Omits "owners", which checks whether GitHub handles exist, but fails with nested team
-          # structures.
-          CHECKS: "duppatterns,files,syntax"
-          # Set this to "notowned,avoid-shadowing" to check that all files are owned by somebody
-          EXPERIMENTAL_CHECKS: "avoid-shadowing"
-        run: result/bin/codeowners-validator
