@@ -95,12 +95,14 @@ jobs:
           echo "TARGET_DRV=$TARGET_DRV"
           echo "TARGET_OUTPUTS=$(nix-store -q --outputs "$TARGET_DRV")"
 
-          # Fast pre-check: if the target eval derivation is already cached in Cachix
-          # (for example, after a merge-queue push), exit without rebuilding.
+          # Fast pre-check: if the target eval output is already available locally
+          # or from any configured substituter, exit without rebuilding.
+          # Note: this pre-check does not verify publication to the selected Cachix
+          # cache; measure reuse from a fresh consumer of the same TARGET_OUTPUTS path.
           if nix-build "$TARGET_DRV" --max-jobs 0 --no-out-link; then
-            echo "Target eval cache hit for $MATRIX_SYSTEM; skipping rebuild."
+            echo "Target already available for $MATRIX_SYSTEM; skipping rebuild."
             exit 0
           fi
 
-          # Cache miss: build locally so Cachix uploads the derivation outputs.
+          # Target not yet available: build locally so Cachix uploads the derivation outputs.
           nix-build "$TARGET_DRV" --out-link target
