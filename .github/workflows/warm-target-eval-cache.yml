@@ -1,0 +1,108 @@
+name: Warm Target Eval Cache
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: warm-target-eval-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    runs-on: ubuntu-slim
+    outputs:
+      systems: ${{ steps.prepare.outputs.systems }}
+    steps:
+      - name: Check Cachix upload credentials
+        env:
+          HAS_CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN_GHA != '' }}
+        run: |
+          if [[ "$HAS_CACHIX_AUTH_TOKEN" != "true" ]]; then
+            echo "::error::CACHIX_AUTH_TOKEN_GHA is not set; cannot upload warmed target eval outputs to Cachix."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            ci/github-script
+
+      - id: prepare
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TARGET_SHA: ${{ github.sha }}
+        with:
+          script: |
+            const { default: supportedSystems } = await import('${{ github.workspace }}/ci/github-script/supportedSystems.ts')
+            const targetSha = process.env.TARGET_SHA
+            core.info(`targetSha: ${targetSha}`)
+            const systems = await supportedSystems({ github, context, targetSha })
+            core.setOutput('systems', systems)
+
+  warm:
+    needs: [prepare]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ${{ fromJSON(needs.prepare.outputs.systems) }}
+    name: ${{ matrix.system }}
+    steps:
+      # This is not supposed to be used and just acts as a fallback.
+      # Without swap, when Eval runs OOM, it will fail badly with a
+      # job that is sometimes not interruptible anymore.
+      # If Eval starts swapping, decrease chunkSize to keep it fast.
+      - name: Enable swap
+        run: |
+          sudo fallocate -l 10G /swap
+          sudo chmod 600 /swap
+          sudo mkswap /swap
+          sudo swapon /swap
+
+      - name: Check out the target commit
+        uses: $/.github/actions/checkout
+        with:
+          target-as-trusted-at: ${{ github.sha }}
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+
+      - uses: cachix/cachix-action@ae1cbf444b9889291590b7d87f4b676406df16aa # v17
+        with:
+          # The nixpkgs-gha cache should not be trusted or used outside of Nixpkgs and its forks' CI.
+          name: ${{ vars.CACHIX_NAME || 'nixpkgs-gha' }}
+          extraPullNames: nixpkgs-gha
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN_GHA }}
+          pushFilter: '(-source|-single-chunk)$'
+
+      - name: Warm the ${{ matrix.system }} target eval cache
+        env:
+          MATRIX_SYSTEM: ${{ matrix.system }}
+        run: |
+          TARGET_DRV=$(nix-instantiate nixpkgs/trusted/ci --arg nixpkgs ./nixpkgs/trusted-pinned -A eval.singleSystem \
+            --argstr evalSystem "$MATRIX_SYSTEM" \
+            --arg chunkSize 8000 \
+            --argstr nixPath "nixVersions.latest")
+
+          echo "TARGET_DRV=$TARGET_DRV"
+          echo "TARGET_OUTPUTS=$(nix-store -q --outputs "$TARGET_DRV")"
+
+          # Fast pre-check: if the target eval output is already available locally
+          # or from any configured substituter, exit without rebuilding.
+          # Note: this pre-check does not verify publication to the selected Cachix
+          # cache; measure reuse from a fresh consumer of the same TARGET_OUTPUTS path.
+          if nix-build "$TARGET_DRV" --max-jobs 0 --no-out-link; then
+            echo "Target already available for $MATRIX_SYSTEM; skipping rebuild."
+            exit 0
+          fi
+
+          # Target not yet available: build locally so Cachix uploads the derivation outputs.
+          nix-build "$TARGET_DRV" --out-link target
