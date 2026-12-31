@@ -1,15 +1,6 @@
 name: Warm Target Eval Cache
 
 on:
-  push:
-    branches:
-      - staging
-      - staging-next
-      - staging-nixos
-      - staging-next-26.11
-      - staging-26.11
-      - staging-nixos-26.11
-      - haskell-updates
   workflow_dispatch:
 
 concurrency:
@@ -24,11 +15,19 @@ defaults:
 
 jobs:
   prepare:
-    if: github.repository_owner == 'NixOS' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-slim
     outputs:
       systems: ${{ steps.prepare.outputs.systems }}
     steps:
+      - name: Check Cachix upload credentials
+        env:
+          HAS_CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN_GHA != '' }}
+        run: |
+          if [[ "$HAS_CACHIX_AUTH_TOKEN" != "true" ]]; then
+            echo "::error::CACHIX_AUTH_TOKEN_GHA is not set; cannot upload warmed target eval outputs to Cachix."
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
