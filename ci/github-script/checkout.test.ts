@@ -6,7 +6,6 @@ import {
   mkdir,
   mkdtemp,
   readFile,
-  readlink,
   rm,
   writeFile,
 } from 'node:fs/promises'
@@ -180,11 +179,26 @@ function createMocks(fixture: FixtureRepo) {
   return { github, context, core, failedMessages }
 }
 
+function createTestRunner(cwd: string) {
+  const recordedCommands: string[][] = []
+  const runCommand: NonNullable<CheckoutProps['runCommand']> = async (
+    cmd,
+    ...args
+  ) => {
+    recordedCommands.push([cmd, ...args])
+    if ((cmd === 'sudo' && args[0] === 'mount') || cmd === 'df') {
+      return
+    }
+    await execFileAsync(cmd, args, { cwd })
+  }
+  return { recordedCommands, runCommand }
+}
+
 test('default checkout creates all four worktrees and mounts tmpfs on Linux', async () => {
   const fixture = await createFixtureRepo()
   try {
     const { github, context, core, failedMessages } = createMocks(fixture)
-    const recordedCommands: string[][] = []
+    const { recordedCommands, runCommand } = createTestRunner(fixture.workspace)
 
     await checkout({
       github,
@@ -197,13 +211,7 @@ test('default checkout creates all four worktrees and mounts tmpfs on Linux', as
         TARGET_SHA: fixture.targetSha,
         RUNNER_OS: 'Linux',
       },
-      runCommand: async (cmd, ...args) => {
-        recordedCommands.push([cmd, ...args])
-        if (cmd === 'sudo' && args[0] === 'mount') {
-          return
-        }
-        await execFileAsync(cmd, args, { cwd: fixture.workspace })
-      },
+      runCommand,
     })
 
     assert.deepEqual(failedMessages, [])
@@ -218,6 +226,9 @@ test('default checkout creates all four worktrees and mounts tmpfs on Linux', as
           cmd[3] === 'tmpfs' &&
           cmd[5] === 'nixpkgs',
       ),
+    )
+    assert.ok(
+      recordedCommands.some((cmd) => cmd[0] === 'df' && cmd[1] === '-h'),
     )
 
     // Verify all 4 worktrees are real directories with expected contents
@@ -266,7 +277,7 @@ test('misc-style merged-only checkout on macOS skips tmpfs and trusted worktrees
   const fixture = await createFixtureRepo()
   try {
     const { github, context, core, failedMessages } = createMocks(fixture)
-    const recordedCommands: string[][] = []
+    const { recordedCommands, runCommand } = createTestRunner(fixture.workspace)
 
     await checkout({
       github,
@@ -278,10 +289,7 @@ test('misc-style merged-only checkout on macOS skips tmpfs and trusted worktrees
         MERGED_SHA: fixture.mergedSha,
         RUNNER_OS: 'macOS',
       },
-      runCommand: async (cmd, ...args) => {
-        recordedCommands.push([cmd, ...args])
-        await execFileAsync(cmd, args, { cwd: fixture.workspace })
-      },
+      runCommand,
     })
 
     assert.deepEqual(failedMessages, [])
@@ -289,6 +297,9 @@ test('misc-style merged-only checkout on macOS skips tmpfs and trusted worktrees
       recordedCommands.some((cmd) => cmd[0] === 'sudo'),
       false,
       'macOS should not invoke sudo mount',
+    )
+    assert.ok(
+      recordedCommands.some((cmd) => cmd[0] === 'df' && cmd[1] === '-h'),
     )
 
     assert.equal(
@@ -315,6 +326,7 @@ test('versioned pin-bump applies patch only to untrusted and cleans up patch fil
   const fixture = await createFixtureRepo()
   try {
     const { github, context, core, failedMessages } = createMocks(fixture)
+    const { recordedCommands, runCommand } = createTestRunner(fixture.workspace)
 
     await checkout({
       github,
@@ -328,9 +340,13 @@ test('versioned pin-bump applies patch only to untrusted and cleans up patch fil
         PIN_BUMP_SHA: fixture.pinBumpSha,
         RUNNER_OS: 'macOS',
       },
+      runCommand,
     })
 
     assert.deepEqual(failedMessages, [])
+    assert.ok(
+      recordedCommands.some((cmd) => cmd[0] === 'df' && cmd[1] === '-h'),
+    )
 
     const untrustedPinnedJson = JSON.parse(
       await readFile(
@@ -378,6 +394,7 @@ test('conflicting pin-bump calls core.setFailed and removes pin-bump.patch', asy
   const fixture = await createFixtureRepo()
   try {
     const { github, context, core, failedMessages } = createMocks(fixture)
+    const { recordedCommands, runCommand } = createTestRunner(fixture.workspace)
 
     await checkout({
       github,
@@ -391,6 +408,7 @@ test('conflicting pin-bump calls core.setFailed and removes pin-bump.patch', asy
         PIN_BUMP_SHA: fixture.conflictingPinBumpSha,
         RUNNER_OS: 'macOS',
       },
+      runCommand,
     })
 
     assert.equal(failedMessages.length, 1)
@@ -400,59 +418,13 @@ test('conflicting pin-bump calls core.setFailed and removes pin-bump.patch', asy
         `Failed to apply ci/pinned\\.json bump commit ${fixture.conflictingPinBumpSha}\\.`,
       ),
     )
+    assert.equal(
+      recordedCommands.some((cmd) => cmd[0] === 'df'),
+      false,
+      'conflicting pin-bump should return before invoking df',
+    )
     await assert.rejects(() =>
       access(join(fixture.workspace, 'pin-bump.patch')),
-    )
-  } finally {
-    await rm(fixture.root, { recursive: true, force: true })
-  }
-})
-
-test('opt-in DEDUPLICATE_PINNED and TMPFS_ACTIVE_ONLY compose cleanly', async () => {
-  const fixture = await createFixtureRepo()
-  try {
-    const { github, context, core, failedMessages } = createMocks(fixture)
-    const recordedCommands: string[][] = []
-
-    await checkout({
-      github,
-      context,
-      core,
-      cwd: fixture.workspace,
-      env: {
-        ...process.env,
-        MERGED_SHA: fixture.mergedSha,
-        TARGET_SHA: fixture.targetSha,
-        DEDUPLICATE_PINNED: 'true',
-        TMPFS_ACTIVE_ONLY: 'true',
-        RUNNER_OS: 'Linux',
-      },
-      runCommand: async (cmd, ...args) => {
-        recordedCommands.push([cmd, ...args])
-        if (cmd === 'sudo' && args[0] === 'mount') {
-          return
-        }
-        await execFileAsync(cmd, args, { cwd: fixture.workspace })
-      },
-    })
-
-    assert.deepEqual(failedMessages, [])
-
-    // Verify tmpfs mounted only on nixpkgs/untrusted
-    const mountCmd = recordedCommands.find(
-      (cmd) => cmd[0] === 'sudo' && cmd[1] === 'mount',
-    )
-    assert.ok(mountCmd, 'expected sudo mount to be invoked')
-    assert.equal(mountCmd[mountCmd.length - 1], join('nixpkgs', 'untrusted'))
-
-    // Verify untrusted-pinned is a symlink to trusted-pinned
-    const linkStat = await lstat(
-      join(fixture.workspace, 'nixpkgs', 'untrusted-pinned'),
-    )
-    assert.equal(linkStat.isSymbolicLink(), true)
-    assert.equal(
-      await readlink(join(fixture.workspace, 'nixpkgs', 'untrusted-pinned')),
-      'trusted-pinned',
     )
   } finally {
     await rm(fixture.root, { recursive: true, force: true })

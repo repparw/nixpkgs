@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { mkdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type * as actionsCore from '@actions/core'
 import type { context as actionsContext } from '@actions/github'
@@ -88,38 +88,22 @@ export default async function checkout({
   const mergedSha = env.MERGED_SHA
   const targetSha = env.TARGET_SHA
   const pinBumpSha = env.PIN_BUMP_SHA
-  const deduplicatePinnedEnabled =
-    env.DEDUPLICATE_PINNED?.toLowerCase() === 'true'
-  const tmpfsActiveOnly = env.TMPFS_ACTIVE_ONLY?.toLowerCase() === 'true'
-
-  const untrustedPinnedSha = await getPinnedSha(pinBumpSha || mergedSha)
-  const trustedPinnedSha = await getPinnedSha(targetSha)
-  const deduplicatePinned = Boolean(
-    deduplicatePinnedEnabled &&
-      untrustedPinnedSha &&
-      trustedPinnedSha &&
-      untrustedPinnedSha === trustedPinnedSha,
-  )
 
   const commits = [
     {
       sha: mergedSha,
       path: 'untrusted',
     },
-    ...(!deduplicatePinned
-      ? [
-          {
-            sha: untrustedPinnedSha,
-            path: 'untrusted-pinned',
-          },
-        ]
-      : []),
+    {
+      sha: await getPinnedSha(pinBumpSha || mergedSha),
+      path: 'untrusted-pinned',
+    },
     {
       sha: targetSha,
       path: 'trusted',
     },
     {
-      sha: trustedPinnedSha,
+      sha: await getPinnedSha(targetSha),
       path: 'trusted-pinned',
     },
   ].filter((entry): entry is { sha: string; path: string } =>
@@ -127,11 +111,6 @@ export default async function checkout({
   )
 
   console.log('Checking out the following commits:', commits)
-  if (deduplicatePinned) {
-    console.log(
-      'Deduplicating identical pinned SHA: symlinking nixpkgs/untrusted-pinned -> trusted-pinned',
-    )
-  }
 
   // Fetching all commits at once is much faster than doing multiple checkouts.
   // This would fail without --refetch, because we had a partial clone before, but changed it above.
@@ -141,31 +120,10 @@ export default async function checkout({
   // On Linux, checking out onto tmpfs takes 1s and is faster by at least 10x.
   // Currently, on Darwin we can only allocate 3.5GB, which isn't enough.
   // See https://github.com/NixOS/nixpkgs/pull/506437
-  // When TMPFS_ACTIVE_ONLY is enabled on Linux, mount tmpfs only at nixpkgs/untrusted
-  // to reclaim ~1.0-1.5 GiB of runner RAM while keeping the active eval worktree fast.
   const nixpkgsDir = join(cwd, 'nixpkgs')
   await mkdir(nixpkgsDir)
   if (env.RUNNER_OS === 'Linux') {
-    if (tmpfsActiveOnly) {
-      if (mergedSha) {
-        const untrustedDir = join('nixpkgs', 'untrusted')
-        await mkdir(join(cwd, untrustedDir))
-        const uid = process.getuid?.() ?? 0
-        const gid = process.getgid?.() ?? 0
-        await run(
-          'sudo',
-          'mount',
-          '-t',
-          'tmpfs',
-          '-o',
-          `uid=${uid},gid=${gid},mode=0755`,
-          'tmpfs',
-          untrustedDir,
-        )
-      }
-    } else {
-      await run('sudo', 'mount', '-t', 'tmpfs', 'tmpfs', 'nixpkgs')
-    }
+    await run('sudo', 'mount', '-t', 'tmpfs', 'tmpfs', 'nixpkgs')
   }
 
   // Git worktree setup can race when multiple worktrees are created and
@@ -182,10 +140,6 @@ export default async function checkout({
     )
     await run('git', '-C', join('nixpkgs', path), 'sparse-checkout', 'disable')
     await run('git', '-C', join('nixpkgs', path), 'checkout', '--progress')
-  }
-
-  if (deduplicatePinned) {
-    await symlink('trusted-pinned', join(nixpkgsDir, 'untrusted-pinned'))
   }
 
   // Apply pin bump to untrusted worktree
