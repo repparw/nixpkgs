@@ -476,17 +476,62 @@ jobs:
         uses: $/.github/actions/checkout
         with:
           merged-as-untrusted-at: ${{ inputs.mergedSha }}
+          include-pinned: false
 
       - name: Install Nix
         uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
 
-      - name: Ensure flake outputs on all systems still evaluate
-        run: nix flake check --all-systems --no-build './nixpkgs/untrusted?shallow=1'
-
-      - name: Query nixpkgs with aliases enabled to check for basic syntax errors
+      - name: Run misc evaluation checks in parallel
         run: |
-          time nix-env -I ./nixpkgs/untrusted -f ./nixpkgs/untrusted -qa '*' --option restrict-eval true --option allow-import-from-derivation false >/dev/null
+          log_dir=$(mktemp -d)
+          trap 'rm -rf "$log_dir"' EXIT
 
-      - name: Ensure NixOS modules meta is valid
-        run: |
-          time nix-instantiate -I ./nixpkgs/untrusted --strict --eval --json ./nixpkgs/untrusted/nixos --arg configuration '{}' --attr config.meta --option restrict-eval true --option allow-import-from-derivation false
+          (
+            nix flake check --all-systems --no-build './nixpkgs/untrusted?shallow=1'
+          ) >"$log_dir/flake.log" 2>&1 &
+          pid_flake=$!
+
+          (
+            time nix-env -I ./nixpkgs/untrusted -f ./nixpkgs/untrusted -qa '*' --option restrict-eval true --option allow-import-from-derivation false >/dev/null
+          ) >"$log_dir/env.log" 2>&1 &
+          pid_env=$!
+
+          (
+            time nix-instantiate -I ./nixpkgs/untrusted --strict --eval --json ./nixpkgs/untrusted/nixos --arg configuration '{}' --attr config.meta --option restrict-eval true --option allow-import-from-derivation false
+          ) >"$log_dir/nixos.log" 2>&1 &
+          pid_nixos=$!
+
+          rc_flake=0
+          wait "$pid_flake" || rc_flake=$?
+
+          rc_env=0
+          wait "$pid_env" || rc_env=$?
+
+          rc_nixos=0
+          wait "$pid_nixos" || rc_nixos=$?
+
+          replay_log() {
+            local title="$1" rc="$2" logfile="$3"
+            echo "::group::$title (exit $rc)"
+            cat "$logfile"
+            if [[ -s "$logfile" && -n "$(tail -c 1 "$logfile")" ]]; then
+              echo
+            fi
+            echo "::endgroup::"
+            if (( rc != 0 )); then
+              echo "::error::$title failed with exit code $rc"
+            fi
+          }
+
+          replay_log "Ensure flake outputs on all systems still evaluate" "$rc_flake" "$log_dir/flake.log"
+          replay_log "Query nixpkgs with aliases enabled to check for basic syntax errors" "$rc_env" "$log_dir/env.log"
+          replay_log "Ensure NixOS modules meta is valid" "$rc_nixos" "$log_dir/nixos.log"
+
+          exit_code=0
+          for rc in "$rc_flake" "$rc_env" "$rc_nixos"; do
+            if (( rc != 0 )); then
+              exit_code=$rc
+              break
+            fi
+          done
+          exit "$exit_code"
