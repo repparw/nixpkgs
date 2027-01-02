@@ -9,6 +9,9 @@ inputs:
     description: "Whether and which SHA to checkout for the target commit in the ./nixpkgs/trusted folder."
   untrusted-pin-bump:
     description: "Commit that bumps ci/pinned.json; when set, ./nixpkgs/untrusted and ./nixpkgs/untrusted-pinned are derived from this commit."
+  include-pinned:
+    description: "Whether to also fetch and checkout the pinned nixpkgs worktrees (./nixpkgs/untrusted-pinned and ./nixpkgs/trusted-pinned)."
+    default: "true"
 
 runs:
   using: composite
@@ -25,6 +28,7 @@ runs:
         MERGED_SHA: ${{ inputs.merged-as-untrusted-at }}
         TARGET_SHA: ${{ inputs.target-as-trusted-at }}
         PIN_BUMP_SHA: ${{ inputs.untrusted-pin-bump }}
+        INCLUDE_PINNED: ${{ inputs.include-pinned }}
       with:
         retries: 3
         script: |
@@ -77,24 +81,25 @@ runs:
           }
 
           const pin_bump_sha = process.env.PIN_BUMP_SHA
+          const include_pinned = process.env.INCLUDE_PINNED !== 'false'
 
           const commits = [
             {
               sha: process.env.MERGED_SHA,
               path: 'untrusted',
             },
-            {
+            ...(include_pinned ? [{
               sha: await getPinnedSha(pin_bump_sha || process.env.MERGED_SHA),
               path: 'untrusted-pinned'
-            },
+            }] : []),
             {
               sha: process.env.TARGET_SHA,
               path: 'trusted',
             },
-            {
+            ...(include_pinned ? [{
               sha: await getPinnedSha(process.env.TARGET_SHA),
               path: 'trusted-pinned'
-            }
+            }] : [])
           ].filter(({ sha }) => Boolean(sha))
 
           console.log('Checking out the following commits:', commits)
